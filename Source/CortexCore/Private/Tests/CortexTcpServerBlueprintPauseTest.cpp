@@ -505,7 +505,7 @@ bool FCortexTcpServerBlueprintPauseInFlightDeferredResultTest::RunTest(const FSt
 	}
 
 	// The command resumes later and completes: that result must not become a second frame.
-	TestTrue(TEXT("The deferred callback was retained"), Retained.IsSet());
+	TestTrue(TEXT("The deferred callback was retained"), static_cast<bool>(Retained)); // TFunction::IsSet is protected on 5.4
 	if (Retained)
 	{
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -569,7 +569,7 @@ bool FCortexTcpServerBlueprintPauseAnswersDeferredTest::RunTest(const FString& P
 			TestEqual(TEXT("Ack reports deferred"), StringField(Ack, TEXT("status")), FString(TEXT("deferred")));
 		}
 	}
-	TestTrue(TEXT("The deferred callback was retained"), Retained.IsSet());
+	TestTrue(TEXT("The deferred callback was retained"), static_cast<bool>(Retained)); // TFunction::IsSet is protected on 5.4
 
 	{
 		TGuardValue<bool> PauseGuard(GIntraFrameDebuggingGameThread, true);

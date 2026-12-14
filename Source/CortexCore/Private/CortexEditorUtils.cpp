@@ -304,7 +304,7 @@ FCortexEditorUtils::EAssetPathStatus FCortexEditorUtils::FindAssetObject(
 	{
 		// The literal object exists, so the load cannot warn; StaticLoadObject follows the redirector
 		// only when its destination is an AssetClass.
-		UObject* Redirected = StaticLoadObject(AssetClass, nullptr, *ObjectPath, FStringView(), LOAD_NoWarn);
+		UObject* Redirected = StaticLoadObject(AssetClass, nullptr, *ObjectPath, {} /* no filename: const TCHAR* on 5.4, FStringView later */, LOAD_NoWarn);
 		if (Redirected != nullptr)
 		{
 			OutObject = Redirected;

@@ -1,4 +1,5 @@
 #include "Operations/CortexEditorUtilityOps.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Operations/CortexEditorBlueprintDebuggerOps.h"
 #include "CortexDeferredExec.h"
 #include "CortexEditorPIEState.h"
@@ -527,10 +528,17 @@ FCortexCommandResult FCortexEditorUtilityOps::ListCVars(const TSharedPtr<FJsonOb
 	FConsoleObjectVisitor Visitor = FConsoleObjectVisitor::CreateLambda(
 		[&Matches, &TotalMatched](const TCHAR* Name, IConsoleObject* Object)
 		{
-			if (Object == nullptr || Object->IsShadowObject())
+			if (Object == nullptr)
 			{
 				return;
 			}
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+			// IConsoleObject::IsShadowObject does not exist before UE 5.5; there are no shadow console objects to skip there.
+			if (Object->IsShadowObject())
+			{
+				return;
+			}
+#endif
 
 			++TotalMatched;
 			const FString ObjectName(Name);

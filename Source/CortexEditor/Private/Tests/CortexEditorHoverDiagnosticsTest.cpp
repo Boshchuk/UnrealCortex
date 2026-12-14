@@ -17,6 +17,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Widgets/SViewport.h" // 5.4 GetGameViewportWidget returns TSharedPtr<SViewport>: needs the complete type
 #include "Framework/Application/SlateUser.h"
 #include "GenericPlatform/GenericApplication.h"
 #include "GenericPlatform/GenericWindow.h"

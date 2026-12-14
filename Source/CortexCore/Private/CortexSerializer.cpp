@@ -540,7 +540,7 @@ namespace
 			}
 
 			const int64 EnumValue = static_cast<int64>(NumericProbe);
-			if (!Enum->IsValidEnumValueOrBitfield(EnumValue))
+			if (!CortexEngineCompat::IsValidEnumValueOrBitfield(Enum, EnumValue))
 			{
 				AddEnumValueWarning(
 					OutWarnings, Enum, FString::Printf(TEXT("%lld"), static_cast<long long>(EnumValue)));

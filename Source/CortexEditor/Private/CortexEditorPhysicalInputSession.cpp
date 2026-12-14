@@ -49,6 +49,34 @@
 #include "Widgets/SViewport.h"
 #include "Widgets/SWidget.h"
 #include "Widgets/SWindow.h"
+#include "Misc/EngineVersionComparison.h"
+
+// UE 5.4 compatibility (try-ue544-core-qa). 5.4 has one flat pre-processor list (index 0 = first) instead of
+// EInputPreProcessorType buckets, no IGameLayerManager::AsWidget(), and no FKeyState::bWasJustFlushed.
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+#define CORTEX_INPUT_PREPROCESSOR_PRE_ENGINE 0
+#define CORTEX_INPUT_PREPROCESSOR_PRE_GAME 0
+#else
+#define CORTEX_INPUT_PREPROCESSOR_PRE_ENGINE EInputPreProcessorType::PreEngine
+#define CORTEX_INPUT_PREPROCESSOR_PRE_GAME EInputPreProcessorType::PreGame
+#endif
+
+namespace CortexPhysicalInputCompat
+{
+	inline TSharedPtr<SWidget> GameLayerManagerWidget(const TSharedPtr<IGameLayerManager>& LayerManager)
+	{
+		if (!LayerManager.IsValid())
+		{
+			return TSharedPtr<SWidget>();
+		}
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		// The engine's only IGameLayerManager is SGameLayerManager, an SCompoundWidget.
+		return StaticCastSharedPtr<SGameLayerManager>(LayerManager);
+#else
+		return LayerManager->AsWidget();
+#endif
+	}
+}
 
 #include "CortexEditorModule.h"
 
@@ -468,7 +496,7 @@ void FCortexEditorPhysicalInputSession::BeginNativeFramePreparationMonitoring()
 		if (FSlateApplication::IsInitialized())
 		{
 			FSlateApplication::Get().RegisterInputPreProcessor(
-				NativePreparationProcessor, EInputPreProcessorType::PreEngine);
+				NativePreparationProcessor, CORTEX_INPUT_PREPROCESSOR_PRE_ENGINE);
 		}
 	}
 }
@@ -568,7 +596,7 @@ FCortexCommandResult FCortexEditorPhysicalInputSession::ResolveNativeFramePrepar
 		? SceneViewport->GetViewportWidget().Pin() : nullptr;
 	const TSharedPtr<IGameLayerManager> LayerManager = ViewportClient->GetGameLayerManager();
 	const TSharedPtr<SWidget> InputRootWidget = LayerManager.IsValid()
-		? TSharedPtr<SWidget>(LayerManager->AsWidget()) : TSharedPtr<SWidget>();
+		? CortexPhysicalInputCompat::GameLayerManagerWidget(LayerManager) : TSharedPtr<SWidget>();
 	if (!ViewportWidget.IsValid() && !InputRootWidget.IsValid())
 	{
 		return MakeErrorResult(CortexErrorCodes::InvalidOperation,
@@ -1088,7 +1116,7 @@ bool FCortexEditorPhysicalInputSession::ResolveTarget(
 	OutBinding.Controller = Controller;
 	OutBinding.Pawn = Pawn;
 	// Runtime UI overlays are siblings of the render viewport, so bind the layer manager root.
-	OutBinding.InputRoot = LayerManager->AsWidget();
+	OutBinding.InputRoot = CortexPhysicalInputCompat::GameLayerManagerWidget(LayerManager);
 	OutBinding.ViewportWidget = SceneViewport->GetViewportWidget();
 	OutBinding.SlateUserIndex = SlateUser->GetUserIndex();
 	OutBinding.InputDevice = InputDevice;
@@ -1465,7 +1493,7 @@ void FCortexEditorPhysicalInputSession::AttachCaptureToBinding()
 		// (CommonInputSubsystem.cpp registers there), so observe from the earlier PreEngine bucket
 		// to guarantee this non-consuming processor always runs first.
 		FSlateApplication::Get().RegisterInputPreProcessor(
-			CaptureProcessor, EInputPreProcessorType::PreEngine);
+			CaptureProcessor, CORTEX_INPUT_PREPROCESSOR_PRE_ENGINE);
 	}
 }
 
@@ -3005,8 +3033,12 @@ FCortexCommandResult FCortexEditorPhysicalInputSession::ReleaseHeldInputs()
 			bPlayerInputReplaced = true;
 			break;
 		}
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		Controller->InputKey(FInputKeyParams(Key, IE_Released, 0.0, false, Binding.InputDevice));
+#else
 		Controller->InputKey(FInputKeyEventArgs(nullptr, Binding.InputDevice, Key, IE_Released,
 			0.0f, false, FPlatformTime::Cycles64()));
+#endif
 		if (Controller->PlayerInput != OriginalPlayerInput)
 		{
 			bPlayerInputReplaced = true;
@@ -3026,7 +3058,9 @@ FCortexCommandResult FCortexEditorPhysicalInputSession::ReleaseHeldInputs()
 			State->bDown = false;
 			State->bDownPrevious = false;
 			State->LastUpDownTransitionTime = static_cast<float>(World->GetRealTimeSeconds());
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 			State->bWasJustFlushed = true;
+#endif
 		}
 	}
 
@@ -3111,7 +3145,7 @@ FCortexCommandResult FCortexEditorPhysicalInputSession::ReleaseHeldInputs()
 			MakeShared<FCortexPhysicalInputCleanupShield>();
 		Shield->ExpectedButton = Button;
 		Shield->ExpectedDevice = Binding.InputDevice;
-		Slate.RegisterInputPreProcessor(Shield, EInputPreProcessorType::PreGame);
+		Slate.RegisterInputPreProcessor(Shield, CORTEX_INPUT_PREPROCESSOR_PRE_GAME);
 		const FVector2D LastViewportPosition = GuardState.IsValid()
 			? GuardState->LastViewportPointerPosition : FVector2D::ZeroVector;
 		const FVector2D ScreenSpace = ToScreenSpacePosition(LastViewportPosition);

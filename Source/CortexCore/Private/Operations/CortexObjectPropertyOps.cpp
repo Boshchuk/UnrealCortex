@@ -5,7 +5,9 @@
 #include "CortexSerializer.h"
 #include "Dom/JsonValue.h"
 #include "Misc/PackageName.h"
-#include "Misc/StringOutputDevice.h"
+#if __has_include("Misc/StringOutputDevice.h")
+#include "Misc/StringOutputDevice.h" // UE 5.4 declares FStringOutputDevice in Containers/UnrealString.h
+#endif
 #include "ScopedTransaction.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"

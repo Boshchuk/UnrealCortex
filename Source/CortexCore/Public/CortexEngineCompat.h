@@ -12,6 +12,9 @@
 #include "UObject/Package.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/WeakObjectPtr.h"
+#include "UObject/Class.h"
+#include <type_traits>
+#include <utility>
 
 class UGameInstance;
 class ULevelEditorPlaySettings;
@@ -107,5 +110,43 @@ namespace CortexEngineCompat
 #else
 		Delegate.ProcessDelegate<UObject>(Parameters);
 #endif
+	}
+
+	/**
+	 * UEnum::IsValidEnumValueOrBitfield is absent on UE 5.4 (5.4 has only IsValidEnumValue). The member is
+	 * detected instead of version-gated because the release that added it (5.5..5.8) is not pinned; the
+	 * fallback mirrors the 5.8 engine body (UObject/Enum.cpp).
+	 */
+	template<typename EnumType, typename = void>
+	struct THasIsValidEnumValueOrBitfield : std::false_type {};
+	template<typename EnumType>
+	struct THasIsValidEnumValueOrBitfield<EnumType,
+		std::void_t<decltype(std::declval<const EnumType&>().IsValidEnumValueOrBitfield(int64(0)))>> : std::true_type {};
+
+	template<typename EnumType>
+	inline bool IsValidEnumValueOrBitfield(const EnumType* Enum, int64 Value)
+	{
+		if constexpr (THasIsValidEnumValueOrBitfield<EnumType>::value)
+		{
+			return Enum->IsValidEnumValueOrBitfield(Value);
+		}
+		else
+		{
+			if (!Enum->HasAnyEnumFlags(EEnumFlags::Flags))
+			{
+				return Enum->IsValidEnumValue(Value);
+			}
+			// Strip every power-of-two enumerator; the last entry is the generated MAX and is skipped.
+			const int32 NumValues = Enum->NumEnums() - 1;
+			for (int32 Index = 0; Index < NumValues && Value != 0; ++Index)
+			{
+				const int64 EnumeratorValue = Enum->GetValueByIndex(Index);
+				if (FMath::IsPowerOfTwo(EnumeratorValue))
+				{
+					Value &= ~EnumeratorValue;
+				}
+			}
+			return Value == 0;
+		}
 	}
 }

@@ -5,6 +5,7 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Widgets/SViewport.h" // 5.4 GetGameViewportWidget returns TSharedPtr<SViewport>: needs the complete type
 #include "Input/Events.h"
 #include "InputCoreTypes.h"
 #include "Tests/AutomationCommon.h"

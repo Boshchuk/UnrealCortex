@@ -64,6 +64,20 @@
 #include "Widgets/SWidget.h"
 #include "Widgets/SViewport.h"
 #include "Widgets/SWindow.h"
+#include "Misc/EngineVersionComparison.h"
+
+namespace
+{
+	// UE 5.4 APlayerController::InputKey takes FInputKeyParams; FInputKeyEventArgs has no timestamp constructor there.
+	void CortexPhysicalInputTestPressKey(APlayerController& Controller, const FInputDeviceId Device, const FKey Key, const EInputEvent Event = IE_Pressed)
+	{
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		Controller.InputKey(FInputKeyParams(Key, Event, 0.0, false, Device));
+#else
+		Controller.InputKey(FInputKeyEventArgs(nullptr, Device, Key, Event, 0));
+#endif
+	}
+}
 
 #include <limits>
 
@@ -308,7 +322,9 @@ public:
 		}
 		if (Mode == ECortexPhysicalInputGateMode::Viewport && WithheldViewportClient.IsValid() && WithheldSceneViewport != nullptr)
 		{
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
 			WithheldViewportClient->AddAssociation(*WithheldSceneViewport);
+#endif
 		}
 	}
 
@@ -358,6 +374,10 @@ private:
 
 	bool EnforceUnregisteredViewport(UWorld* World)
 	{
+#if UE_VERSION_OLDER_THAN(5, 5, 0)
+		// UE 5.4 has no UGameViewportClient::RemoveAssociation/AddAssociation: the viewport gate cannot withhold.
+		return false;
+#else
 		UGameViewportClient* Client = World ? World->GetGameViewport() : nullptr;
 		if (Client == nullptr)
 		{
@@ -378,6 +398,7 @@ private:
 			Client->RemoveAssociation(*WithheldSceneViewport);
 		}
 		return WithheldSceneViewport != nullptr;
+#endif
 	}
 
 	ECortexPhysicalInputGateMode Mode;
@@ -5029,7 +5050,7 @@ bool FCortexPhysicalInputCaptureAdmissionCoverageTest::RunTest(const FString& Pa
 			// observation processor: exactly the pre-processor-install hold the old table missed.
 			for (const FKey Key : { EKeys::Tab, EKeys::Enter, EKeys::I, EKeys::F5, EKeys::Comma, EKeys::Colon })
 			{
-				Controller->InputKey(FInputKeyEventArgs(nullptr, Device, Key, IE_Pressed, 0));
+				CortexPhysicalInputTestPressKey(*Controller, Device, Key);
 			}
 		}, /*bInstallProbe=*/false, /*bArmCapture=*/false, /*bOpenMenu=*/false));
 
@@ -5052,7 +5073,7 @@ bool FCortexPhysicalInputCaptureAdmissionCoverageTest::RunTest(const FString& Pa
 					Denied.ErrorCode, FString(CortexErrorCodes::InvalidOperation));
 				Test.TestFalse(FString::Printf(TEXT("Pre-held %s human state untouched (re-arm denied)"), *Label),
 					F.Session->SetCaptureCallback(MakeFixtureCaptureCallback(Fixture)).bSuccess);
-				Controller->InputKey(FInputKeyEventArgs(nullptr, Device, Key, IE_Released, 0));
+				CortexPhysicalInputTestPressKey(*Controller, Device, Key, IE_Released);
 			}
 
 			// A UI-consumed non-table key delivered through the real preprocessor route is held in

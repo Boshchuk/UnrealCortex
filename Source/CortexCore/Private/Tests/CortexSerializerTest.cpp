@@ -384,7 +384,11 @@ namespace CortexSerializerTagGateTest
 			return nullptr;
 		}
 		Prop->Struct = StructType;
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+		Prop->ElementSize = StructType->GetStructureSize(); // SetElementSize arrived in 5.6 (EK 0.3.8 shim)
+#else
 		Prop->SetElementSize(StructType->GetStructureSize());
+#endif
 		Prop->PropertyFlags = CPF_Edit;
 		return Prop;
 	}
