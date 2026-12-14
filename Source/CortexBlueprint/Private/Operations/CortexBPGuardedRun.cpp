@@ -17,12 +17,19 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "K2Node_Event.h"
 #include "Operations/CortexBPAssetOps.h"
+#include "Operations/CortexBPCommandParams.h"
 #include "Operations/CortexBPCompileSupport.h"
 #include "Operations/CortexBPMigrationGuard.h"
 #include "Operations/CortexBPSnapshotOps.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "ScopedTransaction.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/UnrealType.h"
+#include "HAL/FileManager.h"
+#include "Misc/PackageName.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 namespace
@@ -86,6 +93,97 @@ namespace
 		return Fingerprint.IsValid() ? Fingerprint->GetStringField(TEXT("graph_authoring_hash")) : FString();
 	}
 
+	// Failed-check vocabulary shared by the block reason, the failure details and clear_recovery_block. Every check except
+	// the two compiled-state ones covers authored or operation-owned state, so only a compiled-state-only failure can be
+	// cleared without reloading: the clear command re-verifies the pre-call authored state and leaves the class to a compile.
+	const TCHAR* const CheckRestore = TEXT("restore");
+	const TCHAR* const CheckPostRecovery = TEXT("post_recovery");
+	const TCHAR* const CheckSnapshot = TEXT("snapshot");
+	const TCHAR* const CheckFingerprint = TEXT("fingerprint");
+	const TCHAR* const CheckGraphs = TEXT("graphs");
+	const TCHAR* const CheckExtraDigest = TEXT("extra_digest");
+	const TCHAR* const CheckGeneratedState = TEXT("generated_state");
+	const TCHAR* const CheckRecoveryCompile = TEXT("recovery_compile");
+
+	bool IsCompiledStateCheck(const FString& Name)
+	{
+		return Name == CheckGeneratedState || Name == CheckRecoveryCompile;
+	}
+
+	bool HasOnlyCompiledStateFailures(const TArray<FString>& FailedChecks)
+	{
+		if (FailedChecks.IsEmpty())
+		{
+			return false;
+		}
+		return !FailedChecks.ContainsByPredicate([](const FString& Name) { return !IsCompiledStateCheck(Name); });
+	}
+
+	TArray<FString> CollectFailedChecks(bool bRestored, bool bPostRecovered, bool bSnapshotsEqual, bool bFingerprintEqual,
+		bool bGraphEqual, bool bExtraEqual, bool bGeneratedEqual, bool bRecoveryCompileOk)
+	{
+		TArray<FString> Checks;
+		if (!bRestored) { Checks.Add(CheckRestore); }
+		if (!bPostRecovered) { Checks.Add(CheckPostRecovery); }
+		if (!bSnapshotsEqual) { Checks.Add(CheckSnapshot); }
+		if (!bFingerprintEqual) { Checks.Add(CheckFingerprint); }
+		if (!bGraphEqual) { Checks.Add(CheckGraphs); }
+		if (!bExtraEqual) { Checks.Add(CheckExtraDigest); }
+		if (!bGeneratedEqual) { Checks.Add(CheckGeneratedState); }
+		if (!bRecoveryCompileOk) { Checks.Add(CheckRecoveryCompile); }
+		return Checks;
+	}
+
+	FString SerializeJsonObject(const TSharedPtr<FJsonObject>& Object)
+	{
+		if (!Object.IsValid())
+		{
+			return FString();
+		}
+		FString Text;
+		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text);
+		FJsonSerializer::Serialize(Object.ToSharedRef(), Writer);
+		return Text;
+	}
+
+	const TCHAR* DescribeInMemoryState(bool bVerified, bool bContentRestored, const TArray<FString>& FailedChecks)
+	{
+		if (bVerified)
+		{
+			return TEXT("pre_call_state_restored");
+		}
+		if (bContentRestored && HasOnlyCompiledStateFailures(FailedChecks))
+		{
+			return TEXT("content_restored_compiled_state_unverified");
+		}
+		return TEXT("in_memory_state_unverified");
+	}
+
+	TArray<TSharedPtr<FJsonValue>> BuildNextActions(bool bBlocked, bool bClearable, bool bCompilePhase)
+	{
+		TArray<FString> Actions;
+		if (!bBlocked)
+		{
+			Actions.Add(TEXT("The Blueprint is back at its pre-call state; nothing is blocked."));
+		}
+		else if (bClearable)
+		{
+			Actions.Add(TEXT("Call blueprint_cmd clear_recovery_block with asset_path to clear the failed-recovery block without saving or reloading; it re-verifies the pre-call snapshot, migration fingerprint and graph authoring hash and refuses on any difference."));
+			Actions.Add(TEXT("Compile the Blueprint before saving: the failed run's recovery compile did not verify the in-memory generated class."));
+			Actions.Add(TEXT("Alternatively reload the package with core.reload_asset; that discards unsaved edits on the package."));
+		}
+		else
+		{
+			Actions.Add(TEXT("The rollback could not prove the pre-call state; reload the package from disk with core.reload_asset (discards unsaved edits on that package) or close and reopen the asset. The block cannot be cleared without a reload."));
+		}
+		if (bCompilePhase)
+		{
+			Actions.Add(TEXT("To stage a mutation that only compiles together with later changes, retry with compile:false (and save:false)."));
+		}
+		return CortexBPParams::ToJsonStrings(Actions);
+	}
+
 	/**
 	 * Generic recovery journal: parent, NewVariables, interfaces, a DuplicateObject copy of every top-level graph (composite
 	 * and nested graphs are subobjects, so they are copied with it) and the SCS / inheritable-component template properties.
@@ -132,10 +230,59 @@ namespace
 		};
 		TArray<FTemplateCopy> Templates;
 
+		/**
+		 * A copy of one property value in memory owned by the journal. The property is a native or parent-class property, so it outlives
+		 * the recompile that regenerates the Blueprint's own class (a property declared by the Blueprint's own class is not journaled).
+		 */
+		struct FOwnedValue
+		{
+			const FProperty* Property = nullptr;
+			void* Memory = nullptr;
+
+			FOwnedValue() = default;
+			FOwnedValue(const FOwnedValue&) = delete;
+			FOwnedValue& operator=(const FOwnedValue&) = delete;
+			~FOwnedValue()
+			{
+				if (Memory != nullptr)
+				{
+					Property->DestroyValue(Memory);
+					FMemory::Free(Memory);
+				}
+			}
+		};
+		/** CDO property name -> value copy (only with FSpec::bJournalCdo). */
+		TMap<FName, TSharedPtr<FOwnedValue>> CdoValues;
+
 		FString GraphHash;
 		FString GeneratedDigest;
 		FString ExtraDigest;
 	};
+
+	/**
+	 * Recovery proof recorded with a block: the pre-call comparison inputs of one guarded run. clear_recovery_block
+	 * recomputes the snapshot, fingerprint and graph hash from the live asset and compares them with this copy.
+	 */
+	TSharedPtr<FJsonObject> BuildRecoveryProof(const FCortexBPGuardedRun::FSpec& Spec, const FRunState& State,
+		const FJournal& Journal, const TSharedPtr<FJsonObject>& SnapshotBefore, const FString& FailurePhase, EBlueprintStatus StatusBefore)
+	{
+		TSharedPtr<FJsonObject> Proof = MakeShared<FJsonObject>();
+		Proof->SetStringField(TEXT("op"), Spec.OpName);
+		Proof->SetStringField(TEXT("failure_phase"), FailurePhase);
+		Proof->SetObjectField(TEXT("fingerprint"), State.FingerprintBefore);
+		Proof->SetObjectField(TEXT("snapshot"), SnapshotBefore);
+		TArray<TSharedPtr<FJsonValue>> Sections;
+		for (const FString& Name : Spec.SnapshotSections)
+		{
+			Sections.Add(MakeShared<FJsonValueString>(Name));
+		}
+		Proof->SetArrayField(TEXT("sections"), Sections);
+		Proof->SetStringField(TEXT("graph_hash"), Journal.GraphHash);
+		Proof->SetStringField(TEXT("generated_digest"), Journal.GeneratedDigest);
+		Proof->SetBoolField(TEXT("dirty_before"), State.bDirtyBefore);
+		Proof->SetBoolField(TEXT("compiled_before"), StatusBefore == BS_UpToDate || StatusBefore == BS_UpToDateWithWarnings);
+		return Proof;
+	}
 
 	TArray<TObjectPtr<UEdGraph>>* GraphArray(UBlueprint* Blueprint, int32 Category)
 	{
@@ -412,6 +559,164 @@ namespace
 			}
 		}
 	}
+
+	/**
+	 * A CDO property the journal carries: one the #124 snapshot tracks, declared outside the Blueprint's own class (that class's properties
+	 * are regenerated by the compile, which invalidates them; their defaults come back with the journaled variable defaults and the
+	 * recovery compile), holding no instanced subobject and no strong object reference (the compile can replace or free the referent, and a
+	 * pointer copy would dangle).
+	 */
+	bool IsJournaledCdoProperty(const FProperty* Property, const UBlueprint* Blueprint)
+	{
+		const UClass* Owner = Property->GetOwnerClass();
+		if (Owner == nullptr || Owner == Blueprint->GeneratedClass.Get() || Owner == Blueprint->SkeletonGeneratedClass.Get()
+			|| !Property->HasAnyPropertyFlags(CPF_Edit | CPF_BlueprintVisible)
+			|| Property->HasAnyPropertyFlags(CPF_Deprecated)
+			|| Property->ArrayDim != 1
+			|| Property->ContainsInstancedObjectProperty()
+			|| CastField<FDelegateProperty>(Property) != nullptr
+			|| CastField<FMulticastDelegateProperty>(Property) != nullptr)
+		{
+			return false;
+		}
+		TArray<const FStructProperty*> EncounteredStructProps;
+		return !Property->ContainsObjectReference(EncounteredStructProps);
+	}
+
+	void CaptureCdo(UBlueprint* Blueprint, FJournal& Journal)
+	{
+		const UClass* Class = Blueprint->GeneratedClass;
+		const UObject* Cdo = Class != nullptr ? Class->GetDefaultObject(/*bCreateIfNeeded=*/false) : nullptr;
+		if (Cdo == nullptr)
+		{
+			return;
+		}
+		for (TFieldIterator<FProperty> It(Class); It; ++It)
+		{
+			const FProperty* Property = *It;
+			if (!IsJournaledCdoProperty(Property, Blueprint))
+			{
+				continue;
+			}
+			TSharedRef<FJournal::FOwnedValue> Value = MakeShared<FJournal::FOwnedValue>();
+			Value->Property = Property;
+			Value->Memory = FMemory::Malloc(Property->GetSize(), Property->GetMinAlignment());
+			Property->InitializeValue(Value->Memory);
+			Property->CopyCompleteValue(Value->Memory, Property->ContainerPtrToValuePtr<void>(Cdo));
+			Journal.CdoValues.Add(Property->GetFName(), Value);
+		}
+	}
+
+	/** Writes every journaled CDO value that differs back (compared and copied with the property itself, never through text). */
+	bool RestoreCdo(UBlueprint* Blueprint, const FJournal& Journal)
+	{
+		if (Journal.CdoValues.IsEmpty())
+		{
+			return true;
+		}
+		UClass* Class = Blueprint->GeneratedClass;
+		UObject* Cdo = Class != nullptr ? Class->GetDefaultObject(/*bCreateIfNeeded=*/false) : nullptr;
+		if (Cdo == nullptr)
+		{
+			return false;
+		}
+		bool bOk = true;
+		for (const TPair<FName, TSharedPtr<FJournal::FOwnedValue>>& Pair : Journal.CdoValues)
+		{
+			const FJournal::FOwnedValue& Saved = *Pair.Value;
+			const FProperty* Current = Class->FindPropertyByName(Pair.Key);
+			if (Current != Saved.Property)
+			{
+				bOk = false; // the property is gone or was replaced: it cannot be restored
+				continue;
+			}
+			void* Live = Current->ContainerPtrToValuePtr<void>(Cdo);
+			if (!Current->Identical(Live, Saved.Memory, PPF_None))
+			{
+				Current->CopyCompleteValue(Live, Saved.Memory);
+				bOk = bOk && Current->Identical(Live, Saved.Memory, PPF_None);
+			}
+		}
+		return bOk;
+	}
+
+	/** Records every package marked dirty while it is alive (also a package that was dirty already), with its state before the first mark. */
+	class FDirtiedPackageTracker
+	{
+	public:
+		FDirtiedPackageTracker()
+		{
+			MarkedHandle = UPackage::PackageMarkedDirtyEvent.AddRaw(this, &FDirtiedPackageTracker::OnMarkedDirty);
+			StateHandle = UPackage::PackageDirtyStateChangedEvent.AddRaw(this, &FDirtiedPackageTracker::OnDirtyStateChanged);
+		}
+
+		~FDirtiedPackageTracker()
+		{
+			UPackage::PackageMarkedDirtyEvent.Remove(MarkedHandle);
+			UPackage::PackageDirtyStateChangedEvent.Remove(StateHandle);
+		}
+
+		FDirtiedPackageTracker(const FDirtiedPackageTracker&) = delete;
+		FDirtiedPackageTracker& operator=(const FDirtiedPackageTracker&) = delete;
+
+		/** reload_packages entries, sorted by package name. The target's own package, transient, script and PIE packages are skipped. */
+		TArray<TSharedPtr<FJsonValue>> BuildReloadPackages(const UPackage* Own) const
+		{
+			TArray<TPair<FString, TSharedPtr<FJsonValue>>> Entries;
+			for (const TPair<TWeakObjectPtr<UPackage>, bool>& Pair : Packages)
+			{
+				const UPackage* Package = Pair.Key.Get();
+				if (Package == nullptr || Package == Own || Package == GetTransientPackage()
+					|| Package->HasAnyPackageFlags(PKG_PlayInEditor))
+				{
+					continue;
+				}
+				const FString Name = Package->GetName();
+				if (FPackageName::IsScriptPackage(Name))
+				{
+					continue;
+				}
+				FString File;
+				if (!FPackageName::TryConvertLongPackageNameToFilename(Name, File, FPackageName::GetAssetPackageExtension())
+					|| !IFileManager::Get().FileExists(*File))
+				{
+					File.Reset();
+				}
+				TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+				Entry->SetStringField(TEXT("package"), Name);
+				Entry->SetStringField(TEXT("file"), File);
+				Entry->SetBoolField(TEXT("was_dirty_before"), Pair.Value);
+				const TSharedPtr<FJsonValue> EntryValue = MakeShared<FJsonValueObject>(Entry);
+				Entries.Emplace(Name, EntryValue);
+			}
+			Entries.Sort([](const TPair<FString, TSharedPtr<FJsonValue>>& A, const TPair<FString, TSharedPtr<FJsonValue>>& B) { return A.Key < B.Key; });
+			TArray<TSharedPtr<FJsonValue>> Out;
+			for (const TPair<FString, TSharedPtr<FJsonValue>>& Entry : Entries)
+			{
+				Out.Add(Entry.Value);
+			}
+			return Out;
+		}
+
+	private:
+		void OnMarkedDirty(UPackage* Package, bool bWasDirty)
+		{
+			Packages.FindOrAdd(TWeakObjectPtr<UPackage>(Package), bWasDirty);
+		}
+
+		void OnDirtyStateChanged(UPackage* Package)
+		{
+			// Only the clean -> dirty transition is a modification.
+			if (Package != nullptr && Package->IsDirty())
+			{
+				Packages.FindOrAdd(TWeakObjectPtr<UPackage>(Package), false);
+			}
+		}
+
+		TMap<TWeakObjectPtr<UPackage>, bool> Packages;
+		FDelegateHandle MarkedHandle;
+		FDelegateHandle StateHandle;
+	};
 }
 
 FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
@@ -479,10 +784,20 @@ FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
 	}
 
 	FJournal Journal;
+	TUniquePtr<FDirtiedPackageTracker> DirtiedPackages;
+	if (Spec.bReportDirtiedPackages)
+	{
+		DirtiedPackages = MakeUnique<FDirtiedPackageTracker>();
+	}
+
 	if (!CaptureJournal(Blueprint, Spec, Journal))
 	{
 		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
 			FString::Printf(TEXT("%s: could not record the recovery journal"), *Spec.OpName));
+	}
+	if (Spec.bJournalCdo)
+	{
+		CaptureCdo(Blueprint, Journal);
 	}
 
 	const EBlueprintStatus StatusBefore = Blueprint->Status;
@@ -590,7 +905,9 @@ FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
 			FCortexBPCompileSupport::Compile(Blueprint, RecoveryOptions, Recovery);
 		}
 
-		const bool bPostRecovered = !Spec.PostRecovery || Spec.PostRecovery(Blueprint, RestoreError);
+		const bool bCdoRestored = !Spec.bJournalCdo || RestoreCdo(Blueprint, Journal);
+		const bool bPostRecoveryOk = !Spec.PostRecovery || Spec.PostRecovery(Blueprint, RestoreError);
+		const bool bPostRecovered = bCdoRestored && bPostRecoveryOk;
 		if (GraphAuthoringHash(Blueprint) != Journal.GraphHash)
 		{
 			ReapplyEventReferences(Blueprint, Journal);
@@ -620,7 +937,11 @@ FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
 			|| FCortexGraphFingerprint::ComputeGeneratedStateDigest(Blueprint) == Journal.GeneratedDigest;
 		const bool bExtraEqual = !Spec.DigestExtra || Spec.DigestExtra(Blueprint) == Journal.ExtraDigest;
 		const bool bRecoveryCompileOk = !Spec.bCompile || !Recovery.HasErrors() || StatusBefore == BS_Error;
-		const bool bVerified = bRestored && bPostRecovered && bRecoveryCompileOk && bSnapshotsEqual && bFingerprintEqual && bGraphEqual && bGeneratedEqual && bExtraEqual;
+		const bool bContentRestored = bRestored && bPostRecovered && bSnapshotsEqual && bFingerprintEqual && bGraphEqual && bExtraEqual;
+		const bool bVerified = bContentRestored && bRecoveryCompileOk && bGeneratedEqual;
+		FString BlockReason;
+		TArray<FString> FailedChecks;
+		bool bBlockClearable = false;
 
 		if (bVerified)
 		{
@@ -630,9 +951,15 @@ FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
 		}
 		else
 		{
+			FailedChecks = CollectFailedChecks(bRestored, bPostRecovered, bSnapshotsEqual, bFingerprintEqual, bGraphEqual,
+				bExtraEqual, bGeneratedEqual, bRecoveryCompileOk);
+			BlockReason = FString::Printf(TEXT("%s rollback verification failed (failed: %s)"),
+				*Spec.OpName, *FString::Join(FailedChecks, TEXT(", ")));
+			const FString RecoveryProof = SerializeJsonObject(
+				BuildRecoveryProof(Spec, State, Journal, SnapshotBefore, FailurePhase, StatusBefore));
 			Package->SetDirtyFlag(true);
-			FCortexAssetMutationGuard::Block(Blueprint,
-				FString::Printf(TEXT("%s rollback verification failed"), *Spec.OpName));
+			FCortexAssetMutationGuard::Block(Blueprint, BlockReason, RecoveryProof, FailedChecks);
+			bBlockClearable = !RecoveryProof.IsEmpty() && HasOnlyCompiledStateFailures(FailedChecks);
 			State.RollbackStatus = TEXT("unverified");
 			State.bBlocked = true;
 		}
@@ -646,12 +973,36 @@ FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
 		TSharedPtr<FJsonObject> Details = ToOutcomeJson(State);
 		Details->SetStringField(TEXT("failure_phase"), FailurePhase);
 		Details->SetStringField(TEXT("failure_message"), FailureMessage);
+		Details->SetStringField(TEXT("in_memory_state"), DescribeInMemoryState(bVerified, bContentRestored, FailedChecks));
+		Details->SetBoolField(TEXT("block_clearable_without_reload"), bBlockClearable);
+		if (State.bBlocked)
+		{
+			Details->SetStringField(TEXT("block_reason"), BlockReason);
+		}
+		Details->SetArrayField(TEXT("next_actions"),
+			BuildNextActions(State.bBlocked, bBlockClearable, FailurePhase == TEXT("compile")));
 		Details->SetBoolField(TEXT("rollback_content_restored"), bRestored);
 		Details->SetBoolField(TEXT("rollback_snapshot_matches"), bSnapshotsEqual);
 		Details->SetBoolField(TEXT("rollback_fingerprint_matches"), bFingerprintEqual);
 		Details->SetBoolField(TEXT("rollback_graphs_match"), bGraphEqual);
 		Details->SetBoolField(TEXT("rollback_generated_state_matches"), bGeneratedEqual);
 		Details->SetBoolField(TEXT("rollback_extra_digest_matches"), bExtraEqual);
+		if (Spec.bJournalCdo)
+		{
+			Details->SetBoolField(TEXT("rollback_cdo_restored"), bCdoRestored);
+		}
+		if (DirtiedPackages.IsValid())
+		{
+			const TArray<TSharedPtr<FJsonValue>> ReloadPackages = DirtiedPackages->BuildReloadPackages(Package);
+			Details->SetArrayField(TEXT("reload_packages"), ReloadPackages);
+			if (!ReloadPackages.IsEmpty())
+			{
+				Details->SetStringField(TEXT("reload_instruction"),
+					TEXT("The failed run modified these other loaded packages in memory and the rollback restores only the target Blueprint. "
+						"Reload each from disk before saving anything (Content Browser: right-click the asset, Asset Actions, Reload; or close and reopen the asset). "
+						"A package with was_dirty_before=true carried unsaved edits that the reload also discards."));
+			}
+		}
 		if (Spec.bCompile)
 		{
 			Details->SetStringField(TEXT("recovery_compile_status"), Recovery.Status);
@@ -700,6 +1051,182 @@ FCortexCommandResult FCortexBPGuardedRun::Execute(const FSpec& Spec)
 	State.FingerprintAfter = FCortexBPMigrationGuard::ComputeFingerprint(Blueprint);
 	State.bDirtyAfter = Package->IsDirty();
 	return FCortexCommandRouter::Success(ToOutcomeJson(State));
+}
+
+bool FCortexBPGuardedRun::IsBlockClearableWithoutReload(const FCortexAssetBlockInfo& Info)
+{
+	return !Info.RecoveryProof.IsEmpty() && HasOnlyCompiledStateFailures(Info.FailedChecks);
+}
+
+FCortexCommandResult FCortexBPGuardedRun::ClearRecoveryBlock(const TSharedPtr<FJsonObject>& Params)
+{
+	FCortexCommandResult ParamError;
+	FString AssetPath;
+	bool bDryRun = false;
+	if (!CortexBPParams::ReadRequiredString(Params, TEXT("asset_path"), AssetPath, ParamError)
+		|| !CortexBPParams::ReadOptionalBool(Params, TEXT("dry_run"), false, bDryRun, ParamError))
+	{
+		return ParamError;
+	}
+
+	FString LoadError;
+	UBlueprint* Blueprint = FCortexBPAssetOps::LoadBlueprint(AssetPath, LoadError);
+	if (Blueprint == nullptr)
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::BlueprintNotFound, LoadError);
+	}
+
+	FCortexAssetBlockInfo Info;
+	if (!FCortexAssetMutationGuard::GetBlockInfo(Blueprint, Info))
+	{
+		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+		Data->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
+		Data->SetBoolField(TEXT("dry_run"), bDryRun);
+		Data->SetBoolField(TEXT("cleared"), false);
+		Data->SetBoolField(TEXT("blocked"), false);
+		Data->SetStringField(TEXT("message"), TEXT("The asset is not blocked after a failed recovery"));
+		return FCortexCommandRouter::Success(Data);
+	}
+
+	const FString BlueprintPath = Blueprint->GetPathName();
+	const auto MakeDetails = [&Info, &BlueprintPath, bDryRun]()
+	{
+		TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+		Details->SetStringField(TEXT("asset_path"), BlueprintPath);
+		Details->SetBoolField(TEXT("dry_run"), bDryRun);
+		Details->SetBoolField(TEXT("cleared"), false);
+		Details->SetBoolField(TEXT("blocked"), true);
+		Details->SetStringField(TEXT("block_reason"), Info.Reason);
+		Details->SetArrayField(TEXT("failed_checks"), CortexBPParams::ToJsonStrings(Info.FailedChecks));
+		Details->SetBoolField(TEXT("block_clearable_without_reload"), IsBlockClearableWithoutReload(Info));
+		return Details;
+	};
+
+	const FString ReloadAction = TEXT("Reload the package from disk with core.reload_asset (discards unsaved edits on that package) or close and reopen the asset; the block cannot be cleared without a reload.");
+
+	if (!IsBlockClearableWithoutReload(Info))
+	{
+		TSharedPtr<FJsonObject> Details = MakeDetails();
+		Details->SetArrayField(TEXT("next_actions"), CortexBPParams::ToJsonStrings({ ReloadAction }));
+		const FString Why = Info.RecoveryProof.IsEmpty()
+			? TEXT("the failed run recorded no recovery proof")
+			: FString::Printf(TEXT("the rollback failed the content check(s): %s"), *FString::Join(Info.FailedChecks, TEXT(", ")));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+			FString::Printf(TEXT("Cannot clear the failed-recovery block of %s: %s"), *BlueprintPath, *Why), Details);
+	}
+
+	TSharedPtr<FJsonObject> Proof;
+	{
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Info.RecoveryProof);
+		if (!FJsonSerializer::Deserialize(Reader, Proof) || !Proof.IsValid())
+		{
+			TSharedPtr<FJsonObject> Details = MakeDetails();
+			Details->SetArrayField(TEXT("next_actions"), CortexBPParams::ToJsonStrings({ ReloadAction }));
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+				FString::Printf(TEXT("Cannot clear the failed-recovery block of %s: the recorded recovery proof is not readable"), *BlueprintPath), Details);
+		}
+	}
+
+	const TSharedPtr<FJsonObject>* StoredFingerprint = nullptr;
+	const TSharedPtr<FJsonObject>* StoredSnapshot = nullptr;
+	FString StoredGraphHash;
+	FString StoredGeneratedDigest;
+	const TArray<TSharedPtr<FJsonValue>>* StoredSections = nullptr;
+	TSet<FString> Sections;
+	if (!Proof->TryGetObjectField(TEXT("fingerprint"), StoredFingerprint) || StoredFingerprint == nullptr || !StoredFingerprint->IsValid()
+		|| !Proof->TryGetObjectField(TEXT("snapshot"), StoredSnapshot) || StoredSnapshot == nullptr || !StoredSnapshot->IsValid()
+		|| !Proof->TryGetStringField(TEXT("graph_hash"), StoredGraphHash)
+		|| !Proof->TryGetStringField(TEXT("generated_digest"), StoredGeneratedDigest)
+		|| !Proof->TryGetArrayField(TEXT("sections"), StoredSections) || StoredSections == nullptr)
+	{
+		TSharedPtr<FJsonObject> Details = MakeDetails();
+		Details->SetArrayField(TEXT("next_actions"), CortexBPParams::ToJsonStrings({ ReloadAction }));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+			FString::Printf(TEXT("Cannot clear the failed-recovery block of %s: the recorded recovery proof is incomplete"), *BlueprintPath), Details);
+	}
+	for (const TSharedPtr<FJsonValue>& Value : *StoredSections)
+	{
+		FString Name;
+		if (Value.IsValid() && Value->TryGetString(Name) && !Name.IsEmpty())
+		{
+			Sections.Add(Name);
+		}
+	}
+
+	FString SnapshotError;
+	const TSharedPtr<FJsonObject> CurrentSnapshot = FCortexBPSnapshotOps::BuildSnapshot(Blueprint, Sections, SnapshotError);
+	bool bSnapshotMatches = false;
+	if (CurrentSnapshot.IsValid())
+	{
+		TArray<TSharedPtr<FJsonValue>> Differences;
+		TSharedPtr<FJsonObject> Counts;
+		const FCortexCommandResult Diff = FCortexBPSnapshotOps::DiffSnapshots(*StoredSnapshot, CurrentSnapshot, Sections, Differences, Counts);
+		bSnapshotMatches = Diff.bSuccess && Differences.Num() == 0;
+	}
+	const TSharedPtr<FJsonObject> CurrentFingerprint = FCortexBPMigrationGuard::ComputeFingerprint(Blueprint);
+	const bool bFingerprintMatches = FingerprintsEqual(*StoredFingerprint, CurrentFingerprint);
+	const TSharedPtr<FJsonObject> CurrentGraph = FCortexGraphFingerprint::Compute(Blueprint);
+	FString CurrentGraphHash;
+	if (CurrentGraph.IsValid())
+	{
+		CurrentGraph->TryGetStringField(TEXT("graph_authoring_hash"), CurrentGraphHash);
+	}
+	const bool bGraphMatches = !CurrentGraphHash.IsEmpty() && CurrentGraphHash == StoredGraphHash;
+
+	if (!bSnapshotMatches || !bFingerprintMatches || !bGraphMatches)
+	{
+		TSharedPtr<FJsonObject> Details = MakeDetails();
+		Details->SetBoolField(TEXT("fingerprint_matches"), bFingerprintMatches);
+		Details->SetBoolField(TEXT("snapshot_matches"), bSnapshotMatches);
+		Details->SetBoolField(TEXT("graph_hash_matches"), bGraphMatches);
+		Details->SetObjectField(TEXT("current_fingerprint"), CurrentFingerprint);
+		Details->SetArrayField(TEXT("next_actions"), CortexBPParams::ToJsonStrings({ ReloadAction }));
+		return FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
+			FString::Printf(TEXT("Cannot clear the failed-recovery block of %s: the in-memory asset no longer matches the pre-call state"), *BlueprintPath), Details);
+	}
+
+	const bool bCompiledStateMatches = FCortexGraphFingerprint::ComputeGeneratedStateDigest(Blueprint) == StoredGeneratedDigest;
+	const bool bCompiled = Blueprint->Status == BS_UpToDate || Blueprint->Status == BS_UpToDateWithWarnings;
+
+	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+	Data->SetStringField(TEXT("asset_path"), BlueprintPath);
+	Data->SetBoolField(TEXT("dry_run"), bDryRun);
+	Data->SetBoolField(TEXT("would_clear"), bDryRun);
+	Data->SetBoolField(TEXT("blocked"), bDryRun);
+	Data->SetStringField(TEXT("block_reason"), Info.Reason);
+	Data->SetArrayField(TEXT("failed_checks"), CortexBPParams::ToJsonStrings(Info.FailedChecks));
+	Data->SetBoolField(TEXT("fingerprint_matches"), true);
+	Data->SetBoolField(TEXT("snapshot_matches"), true);
+	Data->SetBoolField(TEXT("graph_hash_matches"), true);
+	Data->SetBoolField(TEXT("compiled_state_matches_before"), bCompiledStateMatches);
+	Data->SetStringField(TEXT("blueprint_status"), bCompiled ? TEXT("up_to_date") : TEXT("not_up_to_date"));
+	Data->SetBoolField(TEXT("package_dirty"), Blueprint->GetOutermost()->IsDirty());
+
+	TArray<FString> Actions;
+	if (!bCompiledStateMatches || !bCompiled)
+	{
+		Actions.Add(TEXT("Compile the Blueprint before saving: the in-memory generated class was not verified against the pre-call state."));
+	}
+	if (bDryRun)
+	{
+		Actions.Add(TEXT("Call again without dry_run to clear the block; the authored state matches the pre-call state."));
+	}
+	else if (Blueprint->GetOutermost()->IsDirty())
+	{
+		Actions.Add(TEXT("The package is still dirty from the failed run; saving writes the current in-memory state."));
+	}
+	Data->SetArrayField(TEXT("next_actions"), CortexBPParams::ToJsonStrings(Actions));
+
+	if (bDryRun)
+	{
+		Data->SetBoolField(TEXT("cleared"), false);
+		return FCortexCommandRouter::Success(Data);
+	}
+
+	Data->SetBoolField(TEXT("cleared"), FCortexAssetMutationGuard::Unblock(Blueprint));
+	FString RemainingReason;
+	Data->SetBoolField(TEXT("blocked"), FCortexAssetMutationGuard::IsBlocked(Blueprint, RemainingReason));
+	return FCortexCommandRouter::Success(Data);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

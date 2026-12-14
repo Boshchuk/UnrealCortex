@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from typing import Optional
-
-_MCP_ROOT = Path(__file__).resolve().parents[4]
-if str(_MCP_ROOT) not in sys.path:
-    sys.path.insert(0, str(_MCP_ROOT))
 
 from tools.umg.composites import register_umg_composite_tools
 
@@ -42,10 +36,12 @@ def register_widget_compose_tools(mcp, connection) -> None:
         path: str,
         widgets: list[dict],
         animations: Optional[list[dict]] = None,
+        dry_run: bool = False,
     ) -> str:
         return captured["create_widget_screen"](
             name=name,
             path=path,
             widgets=widgets,
             animations=animations,
+            dry_run=dry_run,
         )

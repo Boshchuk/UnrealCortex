@@ -1,11 +1,15 @@
 #include "CortexLevelUtils.h"
 
 #include "Components/ActorComponent.h"
+#include "CortexPIEUtils.h"
+#include "CortexPropertyUtils.h"
 #include "CortexTypes.h"
 #include "Dom/JsonObject.h"
+#include "Editor.h"
 #include "Engine/Blueprint.h"
 #include "Engine/Engine.h"
 #include "Engine/LevelStreaming.h"
+#include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "Misc/PackageName.h"
@@ -45,6 +49,112 @@ UWorld* FCortexLevelUtils::GetEditorWorld(FCortexCommandResult& OutError)
         TEXT("No editor world available")
     );
     return nullptr;
+}
+
+UWorld* FCortexLevelUtils::ResolveWorld(const TSharedPtr<FJsonObject>& Params, FCortexCommandResult& OutError)
+{
+    FString WorldMode;
+    if (!ParseWorldMode(Params, WorldMode, OutError))
+    {
+        return nullptr;
+    }
+
+    if (WorldMode.Equals(TEXT("editor"), ESearchCase::IgnoreCase))
+    {
+        return GetEditorWorld(OutError);
+    }
+
+    UWorld* PlayWorld = FCortexPIEUtils::GetPIEWorld();
+    if (PlayWorld == nullptr)
+    {
+        OutError = FCortexPIEUtils::PIENotActiveError();
+        return nullptr;
+    }
+    return PlayWorld;
+}
+
+bool FCortexLevelUtils::ParseWorldMode(
+    const TSharedPtr<FJsonObject>& Params,
+    FString& OutWorldMode,
+    FCortexCommandResult& OutError)
+{
+    OutWorldMode = TEXT("editor");
+    if (!Params.IsValid() || !Params->HasField(TEXT("world")))
+    {
+        return true;
+    }
+
+    FString RequestedWorld;
+    if (!Params->TryGetStringField(TEXT("world"), RequestedWorld) || RequestedWorld.IsEmpty())
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidValue,
+            TEXT("world must be 'editor' or 'pie'")
+        );
+        return false;
+    }
+
+    if (!RequestedWorld.Equals(TEXT("editor"), ESearchCase::IgnoreCase)
+        && !RequestedWorld.Equals(TEXT("pie"), ESearchCase::IgnoreCase))
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidValue,
+            FString::Printf(TEXT("world must be 'editor' or 'pie', got '%s'"), *RequestedWorld)
+        );
+        return false;
+    }
+
+    OutWorldMode = RequestedWorld;
+    return true;
+}
+
+bool FCortexLevelUtils::ShouldTransact(UWorld* World)
+{
+    return World != nullptr && World->WorldType != EWorldType::PIE;
+}
+
+bool FCortexLevelUtils::ApplyWorldToBatchRequest(
+    const TSharedPtr<FJsonObject>& Params,
+    FCortexBatchMutationRequest& Request,
+    FCortexCommandResult& OutError)
+{
+    FString WorldMode;
+    if (!ParseWorldMode(Params, WorldMode, OutError))
+    {
+        return false;
+    }
+
+    if (!Params.IsValid() || !Params->HasField(TEXT("world")))
+    {
+        return true;
+    }
+
+    for (FCortexBatchMutationItem& Item : Request.Items)
+    {
+        if (Item.Params.IsValid() && !Item.Params->HasField(TEXT("world")))
+        {
+            Item.Params->SetStringField(TEXT("world"), WorldMode);
+        }
+    }
+    return true;
+}
+
+FCortexLevelPIETransactionScope::FCortexLevelPIETransactionScope(UWorld* World)
+    : bActive(World != nullptr && World->WorldType == EWorldType::PIE)
+    , PreviousUndo(GUndo)
+{
+    if (bActive)
+    {
+        GUndo = nullptr;
+    }
+}
+
+FCortexLevelPIETransactionScope::~FCortexLevelPIETransactionScope()
+{
+    if (bActive)
+    {
+        GUndo = PreviousUndo;
+    }
 }
 
 AActor* FCortexLevelUtils::FindActorByLabelOrPath(UWorld* World, const FString& ActorIdentifier, FCortexCommandResult& OutError)
@@ -187,6 +297,41 @@ UClass* FCortexLevelUtils::ResolveActorClass(const FString& ClassIdentifier, FCo
     return ResolvedClass;
 }
 
+FBox FCortexLevelUtils::GetWorldBounds(AActor* Actor)
+{
+    if (!Actor)
+    {
+        return FBox(ForceInit);
+    }
+
+    // World-space geometry bounds: registered primitive components, non-colliding included,
+    // through the virtual so per-class overrides (e.g. ALevelBounds) are honored.
+    FBox Box = Actor->GetComponentsBoundingBox(/*bNonColliding=*/true);
+    if (!Box.IsValid)
+    {
+        const FVector Location = Actor->GetActorLocation();
+        Box = FBox(Location, Location);
+    }
+    return Box;
+}
+
+void FCortexLevelUtils::AppendPlacementMetadata(AActor* Actor, TSharedPtr<FJsonObject> Json)
+{
+    if (!Actor || !Json.IsValid())
+    {
+        return;
+    }
+
+    const FBox Box = GetWorldBounds(Actor);
+    TSharedPtr<FJsonObject> Bounds = MakeShared<FJsonObject>();
+    SetVectorArray(Bounds, TEXT("min"), Box.Min);
+    SetVectorArray(Bounds, TEXT("max"), Box.Max);
+    SetVectorArray(Bounds, TEXT("center"), Box.GetCenter());
+    SetVectorArray(Bounds, TEXT("extent"), Box.GetExtent());
+    Json->SetObjectField(TEXT("bounds"), Bounds);
+    SetVectorArray(Json, TEXT("pivot"), Actor->GetActorLocation());
+}
+
 TSharedPtr<FJsonObject> FCortexLevelUtils::SerializeActorSummary(AActor* Actor)
 {
     TSharedPtr<FJsonObject> Json = MakeShared<FJsonObject>();
@@ -318,31 +463,186 @@ TSharedPtr<FJsonObject> FCortexLevelUtils::CollectComponentSuggestions(AActor* A
     return Details;
 }
 
-bool FCortexLevelUtils::TryParseVector(const TSharedPtr<FJsonObject>& Params, const TCHAR* FieldName, const FVector& DefaultValue, FVector& OutVector)
+UActorComponent* FCortexLevelUtils::ResolveComponent(
+    AActor* Actor,
+    const FString& Identifier,
+    FCortexCommandResult& OutError)
 {
-    OutVector = DefaultValue;
+    if (!Actor || Identifier.IsEmpty())
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::ComponentNotFound,
+            FString::Printf(TEXT("Component not found: %s"), *Identifier));
+        return nullptr;
+    }
 
-    const TArray<TSharedPtr<FJsonValue>>* ArrayValue = nullptr;
-    if (!Params.IsValid() || !Params->TryGetArrayField(FieldName, ArrayValue))
+    TArray<UActorComponent*> Components;
+    Actor->GetComponents(Components);
+
+    for (UActorComponent* Component : Components)
+    {
+        if (IsValid(Component) && Component->GetName() == Identifier)
+        {
+            return Component;
+        }
+    }
+
+    const FString ClassIdentifier = Identifier.StartsWith(TEXT("U")) ? Identifier.RightChop(1) : Identifier;
+    TArray<UActorComponent*> ClassMatches;
+    for (UActorComponent* Component : Components)
+    {
+        if (!IsValid(Component))
+        {
+            continue;
+        }
+
+        const FString ComponentClass = Component->GetClass()->GetName();
+        if (ComponentClass == Identifier || ComponentClass == ClassIdentifier)
+        {
+            ClassMatches.Add(Component);
+        }
+    }
+
+    if (ClassMatches.Num() == 1)
+    {
+        return ClassMatches[0];
+    }
+
+    if (ClassMatches.Num() > 1)
+    {
+        TArray<FString> CandidateNames;
+        CandidateNames.Reserve(ClassMatches.Num());
+        for (UActorComponent* Component : ClassMatches)
+        {
+            CandidateNames.Add(Component->GetName());
+        }
+
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::AmbiguousComponent,
+            FString::Printf(
+                TEXT("Component identifier '%s' matches %d components on '%s'; pass an instance name"),
+                *Identifier, ClassMatches.Num(), *Actor->GetName()));
+        OutError.AddContext(TEXT("candidates"), CandidateNames);
+        return nullptr;
+    }
+
+    OutError = FCortexCommandRouter::Error(
+        CortexErrorCodes::ComponentNotFound,
+        FString::Printf(TEXT("Component not found: %s"), *Identifier),
+        CollectComponentSuggestions(Actor));
+    return nullptr;
+}
+
+bool FCortexLevelUtils::ResolveActorPropertyPath(
+    AActor* Actor,
+    const FString& PropertyPath,
+    FProperty*& OutProperty,
+    void*& OutValuePtr,
+    UActorComponent*& OutComponent,
+    FString& OutComponentPropertyName,
+    FCortexCommandResult& OutError)
+{
+    OutComponent = nullptr;
+    OutComponentPropertyName.Reset();
+
+    if (FCortexPropertyUtils::ResolvePropertyPath(Actor, PropertyPath, OutProperty, OutValuePtr))
     {
         return true;
     }
 
-    if (!ArrayValue || ArrayValue->Num() != 3)
+    FString ComponentIdentifier;
+    FString Remainder;
+    if (!PropertyPath.Split(TEXT("."), &ComponentIdentifier, &Remainder)
+        || ComponentIdentifier.IsEmpty()
+        || Remainder.IsEmpty())
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::PropertyNotFound,
+            FString::Printf(TEXT("Property path not found: %s"), *PropertyPath));
+        return false;
+    }
+
+    // An actor property path that failed deeper keeps its property-not-found result instead of
+    // being reinterpreted as a component lookup.
+    if (Actor->GetClass()->FindPropertyByName(FName(*ComponentIdentifier)))
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::PropertyNotFound,
+            FString::Printf(TEXT("Property path not found: %s"), *PropertyPath));
+        return false;
+    }
+
+    FCortexCommandResult ComponentError;
+    UActorComponent* Component = ResolveComponent(Actor, ComponentIdentifier, ComponentError);
+    if (!Component)
+    {
+        OutError = ComponentError;
+        return false;
+    }
+
+    FProperty* Property = Component->GetClass()->FindPropertyByName(FName(*Remainder));
+    if (!Property)
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::PropertyNotFound,
+            FString::Printf(TEXT("Property path not found: %s"), *PropertyPath));
+        return false;
+    }
+
+    OutProperty = Property;
+    OutValuePtr = Property->ContainerPtrToValuePtr<void>(Component);
+    OutComponent = Component;
+    OutComponentPropertyName = Remainder;
+    return true;
+}
+
+namespace
+{
+    /** Vector components must be JSON numbers; a string, null or object element is a refusal. */
+    bool TryReadVectorElements(const TArray<TSharedPtr<FJsonValue>>& Values, FVector& OutVector)
+    {
+        double X = 0.0;
+        double Y = 0.0;
+        double Z = 0.0;
+        if (!Values[0].IsValid() || Values[0]->Type != EJson::Number
+            || !Values[1].IsValid() || Values[1]->Type != EJson::Number
+            || !Values[2].IsValid() || Values[2]->Type != EJson::Number)
+        {
+            return false;
+        }
+
+        Values[0]->TryGetNumber(X);
+        Values[1]->TryGetNumber(Y);
+        Values[2]->TryGetNumber(Z);
+
+        OutVector = FVector(static_cast<float>(X), static_cast<float>(Y), static_cast<float>(Z));
+        return true;
+    }
+}
+
+bool FCortexLevelUtils::TryParseVector(const TSharedPtr<FJsonObject>& Params, const TCHAR* FieldName, const FVector& DefaultValue, FVector& OutVector)
+{
+    OutVector = DefaultValue;
+
+    // An absent field means "keep the default"; a present field of any other shape is a refusal.
+    if (!Params.IsValid() || !Params->HasField(FieldName))
+    {
+        return true;
+    }
+
+    const TArray<TSharedPtr<FJsonValue>>* ArrayValue = nullptr;
+    if (!Params->TryGetArrayField(FieldName, ArrayValue) || !ArrayValue || ArrayValue->Num() != 3)
     {
         return false;
     }
 
-    OutVector.X = static_cast<float>((*ArrayValue)[0]->AsNumber());
-    OutVector.Y = static_cast<float>((*ArrayValue)[1]->AsNumber());
-    OutVector.Z = static_cast<float>((*ArrayValue)[2]->AsNumber());
-    return true;
+    return TryReadVectorElements(*ArrayValue, OutVector);
 }
 
 bool FCortexLevelUtils::ParseVectorField(const TSharedPtr<FJsonObject>& Params, const TCHAR* FieldName, FVector& OutVector)
 {
     const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-    if (!Params->TryGetArrayField(FieldName, Values))
+    if (!Params.IsValid() || !Params->TryGetArrayField(FieldName, Values))
     {
         return false;
     }
@@ -352,10 +652,7 @@ bool FCortexLevelUtils::ParseVectorField(const TSharedPtr<FJsonObject>& Params, 
         return false;
     }
 
-    OutVector.X = static_cast<float>((*Values)[0]->AsNumber());
-    OutVector.Y = static_cast<float>((*Values)[1]->AsNumber());
-    OutVector.Z = static_cast<float>((*Values)[2]->AsNumber());
-    return true;
+    return TryReadVectorElements(*Values, OutVector);
 }
 
 void FCortexLevelUtils::SetVectorArray(TSharedPtr<FJsonObject> Json, const TCHAR* FieldName, const FVector& Vector)

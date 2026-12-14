@@ -6,6 +6,7 @@
 #include "MaterialDomain.h"
 #include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialInterface.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "AssetRegistry/AssetData.h"
@@ -28,6 +29,26 @@
 namespace
 {
 static constexpr int32 SM6_MAX_COLLECTION_REFERENCES = 2;
+
+// Packages that hard-reference the given package, from registry data only (no synchronous loads).
+// A UMaterialInstanceConstant's only hard reference to its parent material is the Parent pointer,
+// so the MIC-class assets in this set are exactly the material's direct instances (issue #224).
+static TSet<FName> GetHardReferencerPackages(IAssetRegistry& AssetRegistry, const FName PackageName)
+{
+	const UE::AssetRegistry::FDependencyQuery Query(UE::AssetRegistry::EDependencyQuery::Hard);
+
+	TArray<FName> ReferencerNames;
+	TSet<FName> Referencers;
+	if (AssetRegistry.GetReferencers(
+		PackageName, ReferencerNames, UE::AssetRegistry::EDependencyCategory::Package, Query))
+	{
+		for (const FName ReferencerName : ReferencerNames)
+		{
+			Referencers.Add(ReferencerName);
+		}
+	}
+	return Referencers;
+}
 
 // Collect distinct MPC references from top-level material expressions.
 static void CollectReferencedCollections(
@@ -320,6 +341,64 @@ UMaterialInstanceConstant* FCortexMaterialAssetOps::LoadInstance(const FString& 
 	return Instance;
 }
 
+UMaterialInterface* FCortexMaterialAssetOps::LoadMaterialInterface(const FString& AssetPath, FCortexCommandResult& OutError)
+{
+	const FString PkgName = FPackageName::ObjectPathToPackageName(AssetPath);
+	if (!FindPackage(nullptr, *PkgName) && !FPackageName::DoesPackageExist(PkgName))
+	{
+		OutError = FCortexCommandRouter::Error(
+			CortexErrorCodes::MaterialNotFound,
+			FString::Printf(TEXT("Material or material instance not found: %s"), *AssetPath)
+		);
+		return nullptr;
+	}
+
+	// Load as UObject first to avoid LogUObjectGlobals warnings when an existing asset has another class.
+	UObject* LoadedObject = LoadObject<UObject>(nullptr, *AssetPath);
+	if (LoadedObject == nullptr)
+	{
+		OutError = FCortexCommandRouter::Error(
+			CortexErrorCodes::MaterialNotFound,
+			FString::Printf(TEXT("Material or material instance not found: %s"), *AssetPath)
+		);
+		return nullptr;
+	}
+
+	UMaterialInterface* MaterialInterface = Cast<UMaterialInterface>(LoadedObject);
+	if (MaterialInterface == nullptr)
+	{
+		OutError = FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			FString::Printf(
+				TEXT("Asset is not a material or material instance: %s (found %s)"),
+				*AssetPath, *LoadedObject->GetClass()->GetName())
+		);
+		return nullptr;
+	}
+
+	return MaterialInterface;
+}
+
+bool FCortexMaterialAssetOps::SaveNewAsset(UObject* Asset, const FString& PackageFilename, FCortexCommandResult& OutError)
+{
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
+	if (UPackage::SavePackage(Asset->GetPackage(), Asset, *PackageFilename, SaveArgs))
+	{
+		return true;
+	}
+
+	TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+	Details->SetStringField(TEXT("asset_path"), Asset->GetPathName());
+	Details->SetStringField(TEXT("filename"), PackageFilename);
+	OutError = FCortexCommandRouter::Error(
+		CortexErrorCodes::SaveFailed,
+		FString::Printf(TEXT("Created %s in memory but failed to save it to %s"), *Asset->GetPathName(), *PackageFilename),
+		Details);
+	return false;
+}
+
 FCortexCommandResult FCortexMaterialAssetOps::ListMaterials(const TSharedPtr<FJsonObject>& Params)
 {
 	FString Path = TEXT("/Game/");
@@ -471,25 +550,24 @@ FCortexCommandResult FCortexMaterialAssetOps::GetMaterial(const TSharedPtr<FJson
 	ParamCount->SetNumberField(TEXT("vector"), VectorParams.Num());
 	ParamCount->SetNumberField(TEXT("texture"), TextureParams.Num());
 
-	// Count material instances
+	// Count material instances from registry referencer data; no synchronous loads (issue #224).
 	IAssetRegistry* AssetRegistry = IAssetRegistry::Get();
 	int32 InstanceCount = 0;
 	if (AssetRegistry)
 	{
-		FARFilter InstanceFilter;
-		InstanceFilter.ClassPaths.Add(UMaterialInstanceConstant::StaticClass()->GetClassPathName());
-		InstanceFilter.bRecursiveClasses = true;
-
-		TArray<FAssetData> AllInstances;
-		AssetRegistry->GetAssets(InstanceFilter, AllInstances);
-
-		for (const FAssetData& InstanceData : AllInstances)
+		const TSet<FName> ReferencerPackages = GetHardReferencerPackages(*AssetRegistry, Material->GetOutermost()->GetFName());
+		if (!ReferencerPackages.IsEmpty())
 		{
-			UMaterialInstanceConstant* Instance = Cast<UMaterialInstanceConstant>(InstanceData.GetAsset());
-			if (Instance && Instance->Parent == Material)
-			{
-				InstanceCount++;
-			}
+			// PackageNames filters by exact package; an empty list would mean "no constraint"
+			// and count every instance in the project.
+			FARFilter InstanceFilter;
+			InstanceFilter.ClassPaths.Add(UMaterialInstanceConstant::StaticClass()->GetClassPathName());
+			InstanceFilter.bRecursiveClasses = true;
+			InstanceFilter.PackageNames = ReferencerPackages.Array();
+
+			TArray<FAssetData> InstanceAssets;
+			AssetRegistry->GetAssets(InstanceFilter, InstanceAssets);
+			InstanceCount = InstanceAssets.Num();
 		}
 	}
 
@@ -574,12 +652,13 @@ FCortexCommandResult FCortexMaterialAssetOps::CreateMaterial(const TSharedPtr<FJ
 	}
 
 	// Save to disk
-	UPackage* Package = NewAsset->GetOutermost();
 	const FString PackageFilename = FPackageName::LongPackageNameToFilename(
-		Package->GetName(), FPackageName::GetAssetPackageExtension());
-	FSavePackageArgs SaveArgs;
-	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-	UPackage::SavePackage(Package, NewAsset, *PackageFilename, SaveArgs);
+		NewAsset->GetPackage()->GetName(), FPackageName::GetAssetPackageExtension());
+	FCortexCommandResult SaveError;
+	if (!SaveNewAsset(NewAsset, PackageFilename, SaveError))
+	{
+		return SaveError;
+	}
 
 	FCortexEditorUtils::NotifyAssetModified(NewAsset);
 
@@ -673,24 +752,21 @@ FCortexCommandResult FCortexMaterialAssetOps::ListInstances(const TSharedPtr<FJs
 	TArray<FAssetData> AssetDataList;
 	AssetRegistry->GetAssets(Filter, AssetDataList);
 
+	TSet<FName> ParentReferencerPackages;
+	if (!ParentMaterialPath.IsEmpty())
+	{
+		ParentReferencerPackages = GetHardReferencerPackages(
+			*AssetRegistry, FName(*FPackageName::ObjectPathToPackageName(ParentMaterialPath)));
+	}
+
 	TArray<TSharedPtr<FJsonValue>> InstancesArray;
 	for (const FAssetData& AssetData : AssetDataList)
 	{
-		// Optional parent filter
-		if (!ParentMaterialPath.IsEmpty())
+		// Optional parent filter: packages that hard-reference the parent material's package are
+		// exactly its direct instances; no synchronous loads (issue #224).
+		if (!ParentMaterialPath.IsEmpty() && !ParentReferencerPackages.Contains(AssetData.PackageName))
 		{
-			UMaterialInstanceConstant* Instance = Cast<UMaterialInstanceConstant>(AssetData.GetAsset());
-			if (Instance && Instance->Parent)
-			{
-				if (Instance->Parent->GetPathName() != ParentMaterialPath)
-				{
-					continue;
-				}
-			}
-			else
-			{
-				continue;
-			}
+			continue;
 		}
 
 		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
@@ -764,10 +840,25 @@ FCortexCommandResult FCortexMaterialAssetOps::GetInstance(const TSharedPtr<FJson
 		TextureOverrides.Add(MakeShared<FJsonValueObject>(Entry));
 	}
 
+	const FStaticParameterSet StaticParameters = Instance->GetStaticParameters();
+	TArray<TSharedPtr<FJsonValue>> StaticSwitchOverrides;
+	for (const FStaticSwitchParameter& Param : StaticParameters.StaticSwitchParameters)
+	{
+		if (!Param.bOverride)
+		{
+			continue;
+		}
+		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetStringField(TEXT("name"), Param.ParameterInfo.Name.ToString());
+		Entry->SetBoolField(TEXT("value"), Param.Value);
+		StaticSwitchOverrides.Add(MakeShared<FJsonValueObject>(Entry));
+	}
+
 	TSharedPtr<FJsonObject> Overrides = MakeShared<FJsonObject>();
 	Overrides->SetArrayField(TEXT("scalar"), ScalarOverrides);
 	Overrides->SetArrayField(TEXT("vector"), VectorOverrides);
 	Overrides->SetArrayField(TEXT("texture"), TextureOverrides);
+	Overrides->SetArrayField(TEXT("static_switch"), StaticSwitchOverrides);
 
 	TArray<TSharedPtr<FJsonValue>> CollectionsArray;
 	TArray<TSharedPtr<FJsonValue>> Sm6Warnings;
@@ -816,16 +907,34 @@ FCortexCommandResult FCortexMaterialAssetOps::CreateInstance(const TSharedPtr<FJ
 		AssetPath = AssetPath.Left(AssetPath.Len() - 1);
 	}
 
-	// Validate parent exists
+	// Validate parent exists and is a supported UMaterialInterface (UMaterial or UMaterialInstanceConstant)
 	FCortexCommandResult LoadError;
-	UMaterial* ParentMaterial = LoadMaterial(ParentMaterialPath, LoadError);
+	UMaterialInterface* ParentMaterial = LoadMaterialInterface(ParentMaterialPath, LoadError);
 	if (ParentMaterial == nullptr)
 	{
 		return LoadError;
 	}
 
-	const FString FullPath = FString::Printf(TEXT("%s/%s"), *AssetPath, *Name);
-	const FString PkgName = FPackageName::ObjectPathToPackageName(FullPath);
+	if (!ParentMaterial->IsA<UMaterial>() && !ParentMaterial->IsA<UMaterialInstanceConstant>())
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			FString::Printf(
+				TEXT("Unsupported parent material type '%s' for %s; expected UMaterial or UMaterialInstanceConstant"),
+				*ParentMaterial->GetClass()->GetName(), *ParentMaterialPath)
+		);
+	}
+
+	// The package name is validated as given, so a '.' in name is refused rather than split into package and object.
+	const FString PkgName = FString::Printf(TEXT("%s/%s"), *AssetPath, *Name);
+	const FString& FullPath = PkgName;
+	FString PackageFilename;
+	FString PathError;
+	if (!FCortexEditorUtils::ValidateNewAssetPackageName(PkgName, PackageFilename, PathError))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, PathError);
+	}
+
 	if (FindPackage(nullptr, *PkgName) || FPackageName::DoesPackageExist(PkgName))
 	{
 		return FCortexCommandRouter::Error(
@@ -843,15 +952,15 @@ FCortexCommandResult FCortexMaterialAssetOps::CreateInstance(const TSharedPtr<FJ
 	UMaterialInstanceConstant* Instance = NewObject<UMaterialInstanceConstant>(
 		Package, FName(*Name), RF_Public | RF_Standalone);
 
-	Instance->Parent = ParentMaterial;
+	Instance->SetParentEditorOnly(ParentMaterial);
 	Instance->MarkPackageDirty();
 
 	// Save to disk
-	const FString PackageFilename = FPackageName::LongPackageNameToFilename(
-		Package->GetName(), FPackageName::GetAssetPackageExtension());
-	FSavePackageArgs SaveArgs;
-	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-	UPackage::SavePackage(Package, Instance, *PackageFilename, SaveArgs);
+	FCortexCommandResult SaveError;
+	if (!SaveNewAsset(Instance, PackageFilename, SaveError))
+	{
+		return SaveError;
+	}
 
 	FCortexEditorUtils::NotifyAssetModified(Instance);
 

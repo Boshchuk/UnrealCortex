@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 
+class UClass;
 class UObject;
 
 /** Shared editor utility functions for the UnrealCortex plugin.
@@ -10,6 +11,34 @@ class UObject;
 class CORTEXCORE_API FCortexEditorUtils
 {
 public:
+	/** How a caller-supplied asset path resolved to an asset object. */
+	enum class EAssetPathStatus : uint8
+	{
+		Found,
+		Empty,
+		InvalidPackage,
+		PackageNotFound,
+		ObjectNotFound,
+		WrongClass,
+	};
+
+	/** Resolve an asset path that may be a package path, an asset object path or the generated class
+	 *  path of that asset (trailing _C). A trailing _C is the generated-class convention only when no
+	 *  asset object of that exact name exists, so an asset whose own name ends in _C keeps priority.
+	 *  Returns the normalized path unchanged when it names a package, an object path or a missing
+	 *  package, so the caller's own not-found error still applies. */
+	static FString ResolveAssetObjectPath(const FString& InPath);
+
+	/** Find the top-level asset object of AssetClass named by a package path, asset object path or
+	 *  generated class path. Loads the package only when it exists, follows a redirector, and never
+	 *  emits a load warning for a missing object or a wrong class. On Found, OutObject and
+	 *  OutResolvedObjectPath receive the asset and its object path. */
+	static EAssetPathStatus FindAssetObject(
+		const FString& InPath,
+		UClass* AssetClass,
+		UObject*& OutObject,
+		FString& OutResolvedObjectPath);
+
 	/** Notify the editor that an asset was modified via MCP.
 	 *  Broadcasts asset update events so the Content Browser and open editors refresh. */
 	static void NotifyAssetModified(UObject* Asset);
@@ -20,8 +49,30 @@ public:
 	/** Return true if the path targets a writable mounted content root. */
 	static bool IsWritableMountedContentPath(const FString& InPath, FString& OutError);
 
+	/** Validate the long package name of a new asset before CreatePackage: a valid long package name as given,
+	 *  under a writable mounted root, mapped to a file. On success OutFilename is the .uasset filename to save to. */
+	static bool ValidateNewAssetPackageName(const FString& PackageName, FString& OutFilename, FString& OutError);
+
 	/** Return mounted content roots that Cortex write operations may target. */
 	static TArray<FString> GetWritableMountedContentRoots();
+
+	/** Delete the given loaded assets in one ObjectTools::ForceDeleteObjects call, then remove the
+	 *  package file of every asset the editor actually deleted. Assets the editor refused (for
+	 *  example because an editor vetoed the delete) keep their object and their file.
+	 *
+	 *  The returned array is aligned with Assets: an empty string means that asset's object was
+	 *  deleted and its package file is gone, otherwise the string describes why the asset and its
+	 *  file were left alone. One failing asset never prevents the other assets from being deleted.
+	 *
+	 *  Must be called on the game thread with the editor loaded. */
+	static TArray<FString> DeleteLoadedAssets(const TArray<UObject*>& Assets);
+
+	/** Return the sorted, unique package names that reference any package in PackageNames from
+	 *  outside that set. Only package dependencies count (an asset must really reference the package);
+	 *  AssetManager management edges are ignored, so a primary asset rule or label never blocks a
+	 *  delete. References between packages inside the set are not reported, so deleting a folder is
+	 *  not blocked by its own assets referencing each other. */
+	static TArray<FString> GetExternalReferencers(const TArray<FName>& PackageNames);
 
 #if WITH_DEV_AUTOMATION_TESTS
 	static void AddTestWritableContentRoot(const FString& InRoot);

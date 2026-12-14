@@ -1,12 +1,12 @@
 #include "CortexDataCommandHandler.h"
 #include "CortexCommandRouter.h"
-#include "CortexCommandContract.h"
 #include "Operations/CortexDataTableOps.h"
 #include "Operations/CortexGameplayTagOps.h"
 #include "Operations/CortexDataAssetOps.h"
 #include "Operations/CortexLocalizationOps.h"
 #include "Operations/CortexAssetSearchOps.h"
 #include "Operations/CortexCurveTableOps.h"
+#include "Operations/CortexDataCurveAssetOps.h"
 #include "Operations/CortexDataExportOps.h"
 #include "Operations/CortexDataSchemaExportOps.h"
 #include "Operations/CortexDataImportQueueOps.h"
@@ -26,13 +26,6 @@ FCortexCommandResult FCortexDataCommandHandler::Execute(
     FDeferredResponseCallback DeferredCallback)
 {
     (void)DeferredCallback;
-
-    // Opted-in commands reject undeclared parameters and missing required ones before any work.
-    FCortexCommandResult ContractError;
-    if (!FCortexCommandContract::ValidateDeclaredParams(DataCommandInfos(), Command, Params, ContractError))
-    {
-        return ContractError;
-    }
 
     // Note: no longer static - virtual override of ICortexDomainHandler
     // DataTable operations
@@ -112,6 +105,10 @@ FCortexCommandResult FCortexDataCommandHandler::Execute(
     {
         return FCortexDataAssetOps::ListDataAssets(Params);
     }
+    if (Command == TEXT("list_data_asset_classes"))
+    {
+        return FCortexDataAssetOps::ListDataAssetClasses(Params);
+    }
     if (Command == TEXT("get_data_asset"))
     {
         return FCortexDataAssetOps::GetDataAsset(Params);
@@ -133,6 +130,10 @@ FCortexCommandResult FCortexDataCommandHandler::Execute(
     if (Command == TEXT("list_string_tables"))
     {
         return FCortexDataLocalizationOps::ListStringTables(Params);
+    }
+    if (Command == TEXT("create_string_table"))
+    {
+        return FCortexDataLocalizationOps::CreateStringTable(Params);
     }
     if (Command == TEXT("get_translations"))
     {
@@ -165,6 +166,14 @@ FCortexCommandResult FCortexDataCommandHandler::Execute(
     if (Command == TEXT("update_curve_table_row"))
     {
         return FCortexDataCurveTableOps::UpdateCurveTableRow(Params);
+    }
+    if (Command == TEXT("get_curve"))
+    {
+        return FCortexDataCurveAssetOps::GetCurve(Params);
+    }
+    if (Command == TEXT("set_curve_keys"))
+    {
+        return FCortexDataCurveAssetOps::SetCurveKeys(Params);
     }
 
     // Raw JSON export operations
@@ -228,7 +237,8 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
             .Required(TEXT("table_path"), TEXT("string"), TEXT("Target DataTable asset path"))
             .Required(TEXT("row_struct"), TEXT("string"), TEXT("Row struct type name")),
         FCortexCommandInfo{ TEXT("list_datatables"), TEXT("List all DataTables") }
-            .Optional(TEXT("path_filter"), TEXT("string"), TEXT("Optional asset path prefix filter")),
+            .Optional(TEXT("path_filter"), TEXT("string"), TEXT("Optional asset path prefix filter"))
+            .Optional(TEXT("include_row_count"), TEXT("boolean"), TEXT("Load each DataTable for row_count and parent_tables (default: false; no synchronous loads otherwise)")),
         FCortexCommandInfo{ TEXT("get_datatable_schema"), TEXT("Get row struct schema") }
             .Required(TEXT("table_path"), TEXT("string"), TEXT("DataTable asset path"))
             .Optional(TEXT("include_inherited"), TEXT("boolean"), TEXT("Include inherited struct fields")),
@@ -265,6 +275,7 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
         FCortexCommandInfo{ TEXT("search_datatable_content"), TEXT("Full-text search in tables") }
             .Required(TEXT("table_path"), TEXT("string"), TEXT("DataTable asset path"))
             .Optional(TEXT("search_text"), TEXT("string"), TEXT("Case-insensitive search text (alias: query)"))
+            .Optional(TEXT("query"), TEXT("string"), TEXT("Alias for search_text, used when search_text is absent or empty"))
             .Optional(TEXT("fields"), TEXT("array"), TEXT("Fields to search"))
             .Optional(TEXT("preview_fields"), TEXT("array"), TEXT("Fields to include in match previews"))
             .Optional(TEXT("limit"), TEXT("number"), TEXT("Maximum matches to return"))
@@ -274,7 +285,8 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
             .Optional(TEXT("keys"), TEXT("array"), TEXT("Exact StringTable keys for string_table_refs mode")),
         FCortexCommandInfo{ TEXT("get_data_catalog"), TEXT("Discovery catalog of all data; build only the selected sections and opt into the full asset path inventory") }
             .Optional(TEXT("sections"), TEXT("array"), TEXT("Catalog sections to build: datatables, gameplay_tags, data_assets, string_tables, curve_tables. Omitted or empty builds every section; unknown names are refused."))
-            .Optional(TEXT("include_asset_paths"), TEXT("boolean"), TEXT("Include the full per-class asset path inventory (default: false; use list_data_assets for one class)")),
+            .Optional(TEXT("include_asset_paths"), TEXT("boolean"), TEXT("Include the full per-class asset path inventory (default: false; use list_data_assets for one class)"))
+            .Optional(TEXT("include_row_count"), TEXT("boolean"), TEXT("Load DataTables and StringTables for row_count, parent_tables, top_fields and entry_count (default: false; no synchronous loads otherwise)")),
         FCortexCommandInfo{ TEXT("resolve_tags"), TEXT("Look up rows by GameplayTag") }
             .Required(TEXT("table_path"), TEXT("string"), TEXT("Target DataTable asset path"))
             .Required(TEXT("tag_field"), TEXT("string"), TEXT("Field containing GameplayTags"))
@@ -288,12 +300,16 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
         FCortexCommandInfo{ TEXT("register_gameplay_tag"), TEXT("Register single tag") }
             .Required(TEXT("tag"), TEXT("string"), TEXT("GameplayTag to register"))
             .Optional(TEXT("dev_comment"), TEXT("string"), TEXT("Optional developer comment"))
-            .Optional(TEXT("source"), TEXT("string"), TEXT("Tag source name")),
+            .Optional(TEXT("ini_file"), TEXT("string"), TEXT("Target ini file (default: project DefaultGameplayTags.ini)")),
         FCortexCommandInfo{ TEXT("register_gameplay_tags"), TEXT("Batch register tags") }
             .Required(TEXT("tags"), TEXT("array"), TEXT("GameplayTags to register")),
         FCortexCommandInfo{ TEXT("list_data_assets"), TEXT("List DataAssets") }
             .Optional(TEXT("class_name"), TEXT("string"), TEXT("Optional class filter"))
             .Optional(TEXT("path_filter"), TEXT("string"), TEXT("Optional asset path prefix"))
+            .StrictParams(),
+        FCortexCommandInfo{ TEXT("list_data_asset_classes"), TEXT("List UDataAsset subclasses that create_data_asset can instantiate; concrete classes by default, loaded Blueprint subclasses included") }
+            .Optional(TEXT("include_abstract"), TEXT("boolean"), TEXT("Include abstract base classes (default: false)"))
+            .Optional(TEXT("path_filter"), TEXT("string"), TEXT("Optional class path prefix filter"))
             .StrictParams(),
         FCortexCommandInfo{ TEXT("get_data_asset"), TEXT("Get deep DataAsset properties with partial/issues diagnostics; optional fields selects property paths") }
             .Required(TEXT("asset_path"), TEXT("string"), TEXT("DataAsset path"))
@@ -310,13 +326,18 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
             .Required(TEXT("asset_path"), TEXT("string"), TEXT("DataAsset path")),
         FCortexCommandInfo{ TEXT("list_string_tables"), TEXT("List StringTables") }
             .Optional(TEXT("path_filter"), TEXT("string"), TEXT("Optional asset path prefix")),
+        FCortexCommandInfo{ TEXT("create_string_table"), TEXT("Create a new StringTable asset") }
+            .Required(TEXT("string_table_path"), TEXT("string"), TEXT("Target StringTable asset path"))
+            .Optional(TEXT("namespace"), TEXT("string"), TEXT("StringTable namespace (default: asset name)"))
+            .StrictParams(),
         FCortexCommandInfo{ TEXT("get_translations"), TEXT("Get StringTable entries") }
             .Required(TEXT("string_table_path"), TEXT("string"), TEXT("StringTable asset path"))
             .Optional(TEXT("key_pattern"), TEXT("string"), TEXT("Optional key filter")),
         FCortexCommandInfo{ TEXT("set_translation"), TEXT("Set StringTable entry") }
             .Required(TEXT("string_table_path"), TEXT("string"), TEXT("StringTable asset path"))
             .Required(TEXT("key"), TEXT("string"), TEXT("StringTable key"))
-            .Required(TEXT("text"), TEXT("string"), TEXT("Localized text value")),
+            .Required(TEXT("text"), TEXT("string"), TEXT("Localized text value"))
+            .Optional(TEXT("save"), TEXT("boolean"), TEXT("Save the asset after setting the entry")),
         FCortexCommandInfo{ TEXT("update_string_table"), TEXT("Apply ordered StringTable batch mutations") }
             .Required(TEXT("string_table_path"), TEXT("string"), TEXT("StringTable asset path"))
             .Required(TEXT("operations"), TEXT("array"), TEXT("Ordered mutation operations"))
@@ -324,12 +345,12 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
             .Optional(TEXT("save"), TEXT("boolean"), TEXT("Save the asset after applying mutations"))
             .Optional(TEXT("verbose"), TEXT("boolean"), TEXT("Include full mutation arrays"))
             .Optional(TEXT("allow_partial"), TEXT("boolean"), TEXT("Skip invalid operations and apply valid ones")),
-        FCortexCommandInfo{ TEXT("search_assets"), TEXT("Asset Registry search") }
+        FCortexCommandInfo{ TEXT("search_assets"), TEXT("Asset Registry search; count_only reports the exact filtered population in count/total_matches with no rows") }
             .Optional(TEXT("query"), TEXT("string"), TEXT("Search text"))
             .Optional(TEXT("class_names"), TEXT("array"), TEXT("Allowed asset classes (exact class names)"))
             .Optional(TEXT("path_prefixes"), TEXT("array"), TEXT("Allowed canonical package folders (recursive)"))
             .Optional(TEXT("fields"), TEXT("array"), TEXT("Projection fields: path, name, class_name, package_path"))
-            .Optional(TEXT("count_only"), TEXT("boolean"), TEXT("Return only the exact match count without rows"))
+            .Optional(TEXT("count_only"), TEXT("boolean"), TEXT("Return only the exact filtered population: count equals total_matches and assets is empty"))
             .Optional(TEXT("offset"), TEXT("number"), TEXT("Result offset for paging"))
             .Optional(TEXT("limit"), TEXT("number"), TEXT("Maximum assets to return"))
             .StrictParams(),
@@ -341,20 +362,30 @@ const TArray<FCortexCommandInfo>& DataCommandInfos()
         FCortexCommandInfo{ TEXT("update_curve_table_row"), TEXT("Update curve row") }
             .Required(TEXT("table_path"), TEXT("string"), TEXT("CurveTable asset path"))
             .Required(TEXT("row_name"), TEXT("string"), TEXT("Curve row identifier"))
-            .Required(TEXT("keyframes"), TEXT("array"), TEXT("Curve keyframes to apply")),
+            .Required(TEXT("keys"), TEXT("array"), TEXT("Curve keys to apply: array of {time, value} objects")),
+        FCortexCommandInfo{ TEXT("get_curve"), TEXT("Read a standalone UCurveFloat/UCurveVector/UCurveLinearColor asset with full key data (interp/tangent modes, tangents, weights), default value and extrapolation. curve filters one channel (Float; X/Y/Z; R/G/B/A); max_keys > 0 emits the first N keys per curve and reports key_count, returned_keys and keys_truncated") }
+            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Curve asset path"))
+            .Optional(TEXT("curve"), TEXT("string"), TEXT("Channel filter: Float; X, Y, Z; R, G, B, A"))
+            .Optional(TEXT("max_keys"), TEXT("number"), TEXT("Maximum keys emitted per curve (default 0 = every key)"))
+            .StrictParams(),
+        FCortexCommandInfo{ TEXT("set_curve_keys"), TEXT("Replace one standalone curve channel's keys with full rich-curve key fields. times must be finite, unique and strictly increasing; omitted modes default to RCIM_Cubic/RCTM_Auto. Optional default_value/pre_infinity_extrap/post_infinity_extrap are applied when present; the package is marked dirty and never saved") }
+            .Required(TEXT("asset_path"), TEXT("string"), TEXT("Curve asset path"))
+            .Required(TEXT("keys"), TEXT("array"), TEXT("Keys: {time, value, interp_mode, tangent_mode, tangent_weight_mode, arrive_tangent, leave_tangent, arrive_tangent_weight, leave_tangent_weight}"))
+            .Optional(TEXT("curve"), TEXT("string"), TEXT("Channel to replace; required for vector/color assets"))
+            .Optional(TEXT("default_value"), TEXT("number"), TEXT("Curve default value"))
+            .Optional(TEXT("pre_infinity_extrap"), TEXT("string"), TEXT("Pre-infinity extrapolation"))
+            .Optional(TEXT("post_infinity_extrap"), TEXT("string"), TEXT("Post-infinity extrapolation")),
         FCortexCommandInfo{ TEXT("export_datatable_json"), TEXT("Export DataTable rows to a JSON file and return a compact summary") }
             .Required(TEXT("table_path"), TEXT("string"), TEXT("DataTable or CompositeDataTable asset path"))
             .Required(TEXT("out_path"), TEXT("string"), TEXT("Output JSON file path"))
             .Optional(TEXT("fields"), TEXT("array"), TEXT("Subset of row fields to serialize"))
             .Optional(TEXT("row_names"), TEXT("array"), TEXT("Exact row names to export"))
             .Optional(TEXT("row_name_pattern"), TEXT("string"), TEXT("Wildcard row-name filter"))
-            .Optional(TEXT("include_schema"), TEXT("boolean"), TEXT("Include row struct schema metadata in the file"))
-            .Optional(TEXT("allow_partial"), TEXT("boolean"), TEXT("Permit serialization warnings without failing")),
+            .Optional(TEXT("include_schema"), TEXT("boolean"), TEXT("Include row struct schema metadata in the file")),
         FCortexCommandInfo{ TEXT("export_string_table_json"), TEXT("Export StringTable entries to a JSON file and return a compact summary") }
             .Required(TEXT("string_table_path"), TEXT("string"), TEXT("StringTable asset path"))
             .Required(TEXT("out_path"), TEXT("string"), TEXT("Output JSON file path"))
-            .Optional(TEXT("key_pattern"), TEXT("string"), TEXT("Wildcard key filter"))
-            .Optional(TEXT("allow_partial"), TEXT("boolean"), TEXT("Permit serialization warnings without failing")),
+            .Optional(TEXT("key_pattern"), TEXT("string"), TEXT("Wildcard key filter")),
         FCortexCommandInfo{ TEXT("export_data_assets_json"), TEXT("Export DataAsset catalog entries or properties to a JSON file and return a compact summary") }
             .Required(TEXT("out_path"), TEXT("string"), TEXT("Output JSON file path"))
             .Optional(TEXT("class_name"), TEXT("string"), TEXT("DataAsset class filter"))

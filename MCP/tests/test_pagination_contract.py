@@ -213,6 +213,61 @@ class TestNativeOwnership:
         assert "bindings" not in payload
         assert len(compact_json(payload)) <= MAX_RESPONSE_CHARS
 
+    @pytest.mark.parametrize(
+        ("command", "params", "data", "array_key"),
+        [
+            (
+                "get_live_widgets",
+                {"widget_class": "/Game/UI/WBP_Test"},
+                {"count": 100, "truncated": False, "instances": [{"index": i, "blob": "x" * 900} for i in range(100)]},
+                "instances",
+            ),
+            (
+                "diff_live_widgets",
+                {"label": "before"},
+                {
+                    "summary": "200 of 400 entries differ",
+                    "differences_truncated": False,
+                    "differences": [{"key": f"[0].k{i}", "before": "x" * 450, "after": "y"} for i in range(200)],
+                },
+                "differences",
+            ),
+            (
+                "get_live_tree",
+                {},
+                {
+                    "root_count": 1,
+                    "returned_roots": 1,
+                    "tree_complete": True,
+                    "roots": [{"name": f"W{i}", "blob": "x" * 900} for i in range(100)],
+                },
+                "roots",
+            ),
+            (
+                "find_live",
+                {},
+                {
+                    "count": 100,
+                    "total": 100,
+                    "truncated": False,
+                    "matches": [{"ref": f"uw-{i}", "blob": "x" * 900} for i in range(100)],
+                },
+                "matches",
+            ),
+        ],
+    )
+    def test_umg_live_widget_reads_are_complete_or_refuse(self, command, params, data, array_key):
+        """Live-widget counts and truncation flags describe the whole native result, so an
+        oversized reply refuses instead of being silently sliced."""
+        router, _ = _router("umg", data)
+
+        payload = json.loads(router(command, params))
+
+        assert payload["_error"] == "RESPONSE_TOO_LARGE"
+        assert "_truncated" not in payload
+        assert array_key not in payload
+        assert len(compact_json(payload)) <= MAX_RESPONSE_CHARS
+
     def test_umg_animation_bindings_detail_read_keeps_the_detailed_envelope(self):
         """The dedicated detailed-read handling must survive the summary-path change."""
         bindings = [
@@ -456,9 +511,32 @@ class TestCompleteOrRefuseReadPolicies:
         assert payload.get("root") is None
         assert "_truncated" not in payload
         suggestion = payload["_suggestion"].lower()
+        assert "out_path" in suggestion
         assert "depth" in suggestion or "max_nodes" in suggestion or "names_only" in suggestion
         assert "get_widget" in suggestion or "names_only" in suggestion
         assert "limit" not in suggestion
+        assert len(compact_json(payload)) <= MAX_RESPONSE_CHARS
+
+    def test_export_migration_analysis_oversize_refusal_names_out_path(self):
+        # The bulk export owns an out_path file route; an oversized inline response must name it instead
+        # of falling through to the generic array truncator.
+        data = {
+            "assets": [
+                {"asset_path": f"/Game/BP_{index}", "analysis": _huge_fields("Field_")}
+                for index in range(20)
+            ],
+            "index": {"assets": [{"asset_path": f"/Game/BP_{index}"} for index in range(20)]},
+            "totals": {"total": 20},
+        }
+        router, _ = _router("blueprint", data)
+
+        payload = json.loads(router("export_migration_analysis", {"path_prefix": "/Game"}))
+
+        assert payload["_error"] == "RESPONSE_TOO_LARGE"
+        assert payload["reader_complete"] is False
+        assert payload.get("assets") is None
+        assert "_truncated" not in payload
+        assert "out_path" in payload["_suggestion"]
         assert len(compact_json(payload)) <= MAX_RESPONSE_CHARS
 
     def test_graph_subgraph_explicit_node_read_is_never_silently_truncated(self):
@@ -486,6 +564,7 @@ class TestCompleteOrRefuseReadPolicies:
         assert payload["graph_name"] == "EventGraph"
         suggestion = payload["_suggestion"]
         assert "node_ids" in suggestion or "include_edges" in suggestion
+        assert "detail" in suggestion and "summary" in suggestion
         assert len(compact_json(payload)) <= MAX_RESPONSE_CHARS
 
         fitting = {
@@ -941,6 +1020,20 @@ class TestBatchQueryPagination:
 
         assert payload["_error"] == "INVALID_INVOCATION_SHAPE"
         assert connection.sends == []
+        assert "at least one command" in payload["_message"]
+
+    def test_missing_container_key_names_expected_and_received_keys(self):
+        connection = _CountingConnection(1)
+        router = _core_router(connection)
+
+        payload = json.loads(router("batch_query", {"list": [{"command": "get_status"}]}))
+
+        assert payload["_error"] == "INVALID_INVOCATION_SHAPE"
+        assert "params.commands" in payload["_message"]
+        assert "'steps'" in payload["_message"]
+        assert "['list']" in payload["_message"]
+        assert "at least one command" not in payload["_message"]
+        assert connection.sends == []
 
     def test_limit_preserves_apply_patch_refusal(self):
         connection = _CountingConnection(1)
@@ -1197,3 +1290,68 @@ class TestNewReflectReadsCompleteOrRefuse:
 
         assert payload["_error"] == "RESPONSE_TOO_LARGE"
         assert "out_path" in payload["_suggestion"]
+
+    @pytest.mark.parametrize(
+        ("domain", "command", "params", "data", "array_key"),
+        [
+            (
+                "data",
+                "get_curve",
+                {"asset_path": "/Game/Curves/C_Test"},
+                {
+                    "asset_path": "/Game/Curves/C_Test",
+                    "curve_count": 1,
+                    "curves": [
+                        {
+                            "name": "Float",
+                            "key_count": 500,
+                            "returned_keys": 500,
+                            "keys_truncated": False,
+                            "keys": [{"time": i, "value": i, "blob": "x" * 200} for i in range(500)],
+                        }
+                    ],
+                },
+                "curves",
+            ),
+            (
+                "blueprint",
+                "get_timeline",
+                {"asset_path": "/Game/BP_Test"},
+                {
+                    "asset_path": "/Game/BP_Test",
+                    "timeline_count": 1,
+                    "timelines": [
+                        {
+                            "name": "Bounce",
+                            "tracks": [
+                                {
+                                    "name": "Z",
+                                    "curves": [
+                                        {
+                                            "name": "Float",
+                                            "key_count": 500,
+                                            "returned_keys": 500,
+                                            "keys_truncated": False,
+                                            "keys": [{"time": i, "value": i, "blob": "x" * 200} for i in range(500)],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                "timelines",
+            ),
+        ],
+    )
+    def test_curve_reads_are_complete_or_refuse(self, domain, command, params, data, array_key):
+        """Full key data is never silently sliced; the refusal names the narrowing selectors."""
+        router, _ = _router(domain, data)
+
+        payload = json.loads(router(command, params))
+
+        assert payload["_error"] == "RESPONSE_TOO_LARGE"
+        assert "_truncated" not in payload
+        assert array_key not in payload
+        assert "max_keys" in payload["_suggestion"]
+        assert len(compact_json(payload)) <= MAX_RESPONSE_CHARS

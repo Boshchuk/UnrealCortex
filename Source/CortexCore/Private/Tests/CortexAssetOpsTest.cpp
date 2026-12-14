@@ -2,16 +2,65 @@
 #include "Modules/ModuleManager.h"
 #include "CortexCommandRouter.h"
 #include "CortexCoreModule.h"
+#include "CortexCoreDelegates.h"
 #include "CortexAssetMutationGuard.h"
 #include "Engine/DataTable.h"
 #include "Editor.h"
 #include "FileHelpers.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "UObject/Package.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Engine/CurveTable.h"
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "UObject/SavePackage.h"
+#include "UObject/UObjectHash.h"
+#include "AssetRegistry/IAssetRegistry.h"
+#include "Materials/Material.h"
+#include "Misc/Guid.h"
+#include "Operations/CortexAssetOps.h"
+#include "PackageTools.h"
 
 namespace
 {
+class FCortexTestReloadObserver : public FCortexAssetReloadObserver
+{
+public:
+	TArray<FString> Captured;
+
+	virtual void CaptureBeforeReload(const TArray<FString>& AssetObjectPaths) override
+	{
+		Captured = AssetObjectPaths;
+	}
+
+	virtual TSharedPtr<FJsonObject> BuildAfterReloadReport() override
+	{
+		if (Captured.IsEmpty())
+		{
+			return nullptr;
+		}
+		TSharedRef<FJsonObject> Owner = MakeShared<FJsonObject>();
+		Owner->SetStringField(TEXT("reloaded_asset"), Captured[0]);
+		Owner->SetStringField(TEXT("asset_path"), TEXT("/Game/Temp/FakeOwner.FakeOwner"));
+		Owner->SetStringField(TEXT("widget_name"), TEXT("EmbA"));
+		Owner->SetBoolField(TEXT("null"), true);
+
+		TSharedRef<FJsonObject> Report = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> OwnerValues;
+		OwnerValues.Add(MakeShared<FJsonValueObject>(Owner));
+		Report->SetArrayField(TEXT("owners"), OwnerValues);
+		Report->SetNumberField(TEXT("null_count"), 1);
+		return Report;
+	}
+};
+
+TSharedPtr<FCortexAssetReloadObserver> MakeTestReloadObserver()
+{
+	return MakeShared<FCortexTestReloadObserver>();
+}
+
 TSharedPtr<FJsonObject> ExecuteSingleFingerprintRequest(FCortexCommandRouter& Router, const FString& AssetPath)
 {
 	TSharedPtr<FJsonObject> RequestParams = MakeShared<FJsonObject>();
@@ -303,6 +352,84 @@ bool FCortexAssetSaveDryRunTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("dry_run should be true in response"), bDryRun);
 	}
 
+	return true;
+}
+
+// save_asset under dry_run must not load glob/path matches that are not already in memory
+// (issue #224 item 8): an unloaded package cannot be dirty.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexAssetSaveDryRunNoLoadTest,
+	"Cortex.Core.Asset.SaveAsset.DryRunNoLoad",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FCortexAssetSaveDryRunNoLoadTest::RunTest(const FString& Parameters)
+{
+	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits).Right(8);
+	const FString AssetName = FString::Printf(TEXT("M_SaveNoLoad_%s"), *Suffix);
+	const FString PackageName = FString::Printf(TEXT("/Game/Temp/CortexSaveNoLoad_%s"), *Suffix);
+	const FString ObjectPath = FString::Printf(TEXT("%s.%s"), *PackageName, *AssetName);
+	const FString PackageFilename = FPackageName::LongPackageNameToFilename(
+		PackageName, FPackageName::GetAssetPackageExtension());
+
+	UPackage* Package = CreatePackage(*PackageName);
+	UMaterial* Asset = NewObject<UMaterial>(Package, FName(*AssetName), RF_Public | RF_Standalone);
+
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
+	if (!TestTrue(TEXT("Fixture saved clean"), UPackage::SavePackage(Package, Asset, *PackageFilename, SaveArgs)))
+	{
+		Asset->MarkAsGarbage();
+		return false;
+	}
+
+	IAssetRegistry& Registry = FAssetRegistryModule::GetRegistry();
+	Registry.ScanFilesSynchronous({PackageFilename}, true);
+
+	TArray<UPackage*> ToUnload = {Package};
+	FText UnloadError;
+	if (!TestTrue(TEXT("Fixture package unloaded"), UPackageTools::UnloadPackages(ToUnload, UnloadError, true)))
+	{
+		TArray<UPackage*> Loaded = {FindPackage(nullptr, *PackageName)};
+		if (Loaded[0] != nullptr)
+		{
+			UPackageTools::UnloadPackages(Loaded, UnloadError, true);
+		}
+		IFileManager::Get().Delete(*PackageFilename, false, true);
+		Registry.ScanModifiedAssetFiles({PackageFilename});
+		return false;
+	}
+
+	TSharedPtr<FJsonObject> RequestParams = MakeShared<FJsonObject>();
+	RequestParams->SetStringField(TEXT("asset_path"), ObjectPath);
+	RequestParams->SetBoolField(TEXT("dry_run"), true);
+
+	const FCortexCommandResult Result = FCortexAssetOps::SaveAsset(RequestParams);
+
+	TestTrue(TEXT("save_asset dry_run should succeed"), Result.bSuccess);
+	TestTrue(TEXT("save_asset dry_run returns a data payload"), Result.Data.IsValid());
+
+	if (Result.Data.IsValid())
+	{
+		bool bCanSave = true;
+		Result.Data->TryGetBoolField(TEXT("can_save"), bCanSave);
+		TestFalse(TEXT("Clean unloaded package cannot be saved"), bCanSave);
+
+		bool bWasDirty = true;
+		Result.Data->TryGetBoolField(TEXT("was_dirty"), bWasDirty);
+		TestFalse(TEXT("Unloaded package is not dirty"), bWasDirty);
+	}
+
+	TestNull(TEXT("Package stays unloaded under dry_run"), FindPackage(nullptr, *PackageName));
+
+	TArray<UPackage*> Loaded = {FindPackage(nullptr, *PackageName)};
+	if (Loaded[0] != nullptr)
+	{
+		UPackageTools::UnloadPackages(Loaded, UnloadError, true);
+	}
+	IFileManager::Get().Delete(*PackageFilename, false, true);
+	Registry.ScanModifiedAssetFiles({PackageFilename});
 	return true;
 }
 
@@ -853,6 +980,152 @@ bool FCortexCoreBlockedSaveDispatchTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexCoreBlockedReloadClearsBlockTest,
+	"Cortex.Core.ZBlockedReloadClearsBlock",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCortexCoreBlockedReloadClearsBlockTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FString AssetPath = TEXT("/Game/Data/DT_TestSimple");
+	UObject* Asset = StaticLoadObject(UObject::StaticClass(), nullptr, *AssetPath);
+	TestNotNull(TEXT("persisted fixture asset resolves"), Asset);
+	if (!Asset) return false;
+	FCortexAssetMutationGuard::Block(Asset, TEXT("forced recovery verification failure"));
+	FCortexCommandRouter& Router =
+		FModuleManager::GetModuleChecked<FCortexCoreModule>(TEXT("CortexCore")).GetCommandRouter();
+	FString Reason;
+
+	TSharedPtr<FJsonObject> DryRunParams = MakeShared<FJsonObject>();
+	DryRunParams->SetStringField(TEXT("asset_path"), AssetPath);
+	DryRunParams->SetBoolField(TEXT("dry_run"), true);
+	TestTrue(TEXT("dry-run reload succeeds"), Router.Execute(TEXT("core.reload_asset"), DryRunParams).bSuccess);
+	TestTrue(TEXT("dry-run reload keeps the block"), FCortexAssetMutationGuard::IsPathBlocked(AssetPath, Reason));
+
+	TSharedPtr<FJsonObject> ReloadParams = MakeShared<FJsonObject>();
+	ReloadParams->SetStringField(TEXT("asset_path"), AssetPath);
+	const FCortexCommandResult Result = Router.Execute(TEXT("core.reload_asset"), ReloadParams);
+	TestTrue(TEXT("reload succeeds"), Result.bSuccess);
+	bool bReloaded = false;
+	bool bBlockCleared = false;
+	TestTrue(TEXT("reload reports reloaded"), Result.Data.IsValid() && Result.Data->TryGetBoolField(TEXT("reloaded"), bReloaded) && bReloaded);
+	TestTrue(TEXT("reload reports the cleared block"),
+		Result.Data.IsValid() && Result.Data->TryGetBoolField(TEXT("block_cleared"), bBlockCleared) && bBlockCleared);
+	TestFalse(TEXT("reload from disk clears the block"), FCortexAssetMutationGuard::IsPathBlocked(AssetPath, Reason));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexCoreBlockedPartialReloadKeepsBlockTest,
+	"Cortex.Core.ZBlockedPartialReloadKeepsBlock",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCortexCoreBlockedPartialReloadKeepsBlockTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FString ReloadablePath = TEXT("/Game/Data/DT_TestSimple");
+	const FString SkippedPath = TEXT("/Game/Data/CT_TestCurve");
+	UObject* Reloadable = StaticLoadObject(UObject::StaticClass(), nullptr, *ReloadablePath);
+	UObject* Skipped = StaticLoadObject(UObject::StaticClass(), nullptr, *SkippedPath);
+	TestNotNull(TEXT("reloadable fixture resolves"), Reloadable);
+	TestNotNull(TEXT("skipped fixture resolves"), Skipped);
+	if (!Reloadable || !Skipped) return false;
+	FCortexAssetMutationGuard::Block(Reloadable, TEXT("forced recovery verification failure"));
+	FCortexAssetMutationGuard::Block(Skipped, TEXT("forced recovery verification failure"));
+
+	// The engine refuses to reload an in-memory-only package even though its file exists, so one
+	// batch member stays unreloaded while the other succeeds.
+	UPackage* SkippedPackage = Skipped->GetOutermost();
+	const bool bHadInMemoryOnly = SkippedPackage->HasAnyPackageFlags(PKG_InMemoryOnly);
+	SkippedPackage->SetPackageFlags(PKG_InMemoryOnly);
+	AddExpectedMessage(TEXT("cannot reload '/Game/Data/CT_TestCurve' as it is marked PKG_InMemoryOnly"),
+		ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1, false);
+	TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
+	Params->SetArrayField(TEXT("asset_path"),
+		{ MakeShared<FJsonValueString>(ReloadablePath), MakeShared<FJsonValueString>(SkippedPath) });
+	const FCortexCommandResult Result = FModuleManager::GetModuleChecked<FCortexCoreModule>(TEXT("CortexCore"))
+		.GetCommandRouter().Execute(TEXT("core.reload_asset"), Params);
+	if (!bHadInMemoryOnly)
+	{
+		SkippedPackage->ClearPackageFlags(PKG_InMemoryOnly);
+	}
+
+	const TArray<TSharedPtr<FJsonValue>>* Results = nullptr;
+	TestTrue(TEXT("batch reload returns two entries"), Result.Data.IsValid()
+		&& Result.Data->TryGetArrayField(TEXT("results"), Results) && Results && Results->Num() == 2);
+	if (Results && Results->Num() == 2)
+	{
+		bool bReloaded = true;
+		(*Results)[1]->AsObject()->TryGetBoolField(TEXT("reloaded"), bReloaded);
+		TestFalse(TEXT("the unreloaded package is reported as not reloaded"), bReloaded);
+	}
+	FString Reason;
+	TestFalse(TEXT("the reloaded package is unblocked"), FCortexAssetMutationGuard::IsPathBlocked(ReloadablePath, Reason));
+	TestTrue(TEXT("the unreloaded package stays blocked"), FCortexAssetMutationGuard::IsPathBlocked(SkippedPath, Reason));
+	FCortexAssetMutationGuard::ClearPackage(FPackageName::ObjectPathToPackageName(SkippedPath));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexCoreBlockedCorruptReloadKeepsBlockTest,
+	"Cortex.Core.ZBlockedCorruptReloadKeepsBlock",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCortexCoreBlockedCorruptReloadKeepsBlockTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FString PackageName = TEXT("/Game/Temp/CortexCoreTest_CorruptReload/CT_CorruptReload");
+	const FString AssetPath = PackageName + TEXT(".CT_CorruptReload");
+	const FString Filename = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+	IFileManager::Get().Delete(*Filename, false, true, true);
+	UPackage* Package = CreatePackage(*PackageName);
+	UCurveTable* Asset = NewObject<UCurveTable>(Package, TEXT("CT_CorruptReload"), RF_Public | RF_Standalone);
+	FAssetRegistryModule::AssetCreated(Asset);
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
+	TestTrue(TEXT("fixture saved to disk"), UPackage::SavePackage(Package, Asset, *Filename, SaveArgs));
+	FCortexAssetMutationGuard::Block(Asset, TEXT("forced recovery verification failure"));
+
+	// Expected engine diagnostics for the corrupted file (asset registry rescans may repeat them).
+	AddExpectedMessage(TEXT("Package is unloadable: .*CT_CorruptReload\\.uasset"), ELogVerbosity::Error,
+		EAutomationExpectedMessageFlags::Contains, 0, true);
+	AddExpectedMessage(TEXT("The summary for the package '/Game/Temp/CortexCoreTest_CorruptReload/CT_CorruptReload' is invalid"),
+		ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, 0, false);
+	AddExpectedMessage(TEXT("ReloadPackage failed to find a replacement object for 'CT_CorruptReload'"),
+		ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0, false);
+	// The file on disk can no longer produce the asset, so a reload must not count as a recovery.
+	TArray<uint8> Garbage;
+	Garbage.Init(0xAB, 64);
+	TestTrue(TEXT("fixture file corrupted"), FFileHelper::SaveArrayToFile(Garbage, *Filename));
+	TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
+	Params->SetStringField(TEXT("asset_path"), AssetPath);
+	const FCortexCommandResult Result = FModuleManager::GetModuleChecked<FCortexCoreModule>(TEXT("CortexCore"))
+		.GetCommandRouter().Execute(TEXT("core.reload_asset"), Params);
+
+	bool bReloaded = true;
+	TestTrue(TEXT("reload reports an entry"), Result.Data.IsValid() && Result.Data->TryGetBoolField(TEXT("reloaded"), bReloaded));
+	TestFalse(TEXT("a corrupt package is not reported as reloaded"), bReloaded);
+	FString Reason;
+	TestTrue(TEXT("a corrupt package stays blocked"), FCortexAssetMutationGuard::IsPathBlocked(AssetPath, Reason));
+
+	FCortexAssetMutationGuard::ClearPackage(PackageName);
+	if (UPackage* Remaining = FindPackage(nullptr, *PackageName))
+	{
+		ForEachObjectWithOuter(Remaining, [](UObject* Object)
+		{
+			Object->ClearFlags(RF_Public | RF_Standalone);
+			Object->MarkAsGarbage();
+		});
+		Remaining->ClearFlags(RF_Standalone);
+		Remaining->MarkAsGarbage();
+	}
+	IFileManager::Get().Delete(*Filename, false, true, true);
+	IAssetRegistry::GetChecked().ScanPathsSynchronous({ TEXT("/Game/Temp/CortexCoreTest_CorruptReload") }, true);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FCortexCoreBlockedBatchSaveDispatchTest,
 	"Cortex.Core.ZBlockedBatchSaveDispatch",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -875,5 +1148,62 @@ bool FCortexCoreBlockedBatchSaveDispatchTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("blocked batch save rejects before commit"), Result.bSuccess);
 	TestEqual(TEXT("blocked batch save error code"), Result.ErrorCode, CortexErrorCodes::InvalidOperation);
 	TestFalse(TEXT("blocked batch save leaves package clean"), Asset->GetOutermost()->IsDirty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexAssetReloadObserverReportTest,
+	"Cortex.Core.Asset.ReloadAsset.ObserverReport",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FCortexAssetReloadObserverReportTest::RunTest(const FString& Parameters)
+{
+	FCortexCoreModule& CoreModule =
+		FModuleManager::GetModuleChecked<FCortexCoreModule>(TEXT("CortexCore"));
+	const FOnCortexCreateAssetReloadObserver Previous = CoreModule.GetAssetReloadObserverFactory();
+	CoreModule.ClearAssetReloadObserverFactory();
+	CoreModule.SetAssetReloadObserverFactory(
+		FOnCortexCreateAssetReloadObserver::CreateStatic(&MakeTestReloadObserver));
+	ON_SCOPE_EXIT
+	{
+		CoreModule.ClearAssetReloadObserverFactory();
+		if (Previous.IsBound())
+		{
+			CoreModule.SetAssetReloadObserverFactory(Previous);
+		}
+	};
+
+	TSharedPtr<FJsonObject> RequestParams = MakeShared<FJsonObject>();
+	RequestParams->SetStringField(TEXT("asset_path"), TEXT("/Game/Data/DT_TestSimple"));
+	const FCortexCommandResult Result = CoreModule.GetCommandRouter().Execute(TEXT("core.reload_asset"), RequestParams);
+	if (!TestTrue(TEXT("reload succeeds"), Result.bSuccess) || !Result.Data.IsValid())
+	{
+		return false;
+	}
+
+	const FString Instruction = Result.Data->HasField(TEXT("embedded_instruction"))
+		? Result.Data->GetStringField(TEXT("embedded_instruction")) : FString();
+	TestTrue(TEXT("The instruction requires a fresh Editor process"), Instruction.Contains(TEXT("fresh Editor process")));
+	bool bWarningNamesTheRisk = false;
+	for (const FString& Warning : Result.Warnings)
+	{
+		bWarningNamesTheRisk |= Warning.Contains(TEXT("fresh Editor process"));
+	}
+	TestTrue(TEXT("A warning carries the instruction"), bWarningNamesTheRisk);
+
+	const TArray<TSharedPtr<FJsonValue>>* Owners = nullptr;
+	if (TestTrue(TEXT("embedded_owners is promoted from the single result"),
+		Result.Data->TryGetArrayField(TEXT("embedded_owners"), Owners) && Owners != nullptr && Owners->Num() == 1))
+	{
+		const TSharedPtr<FJsonObject> Owner = (*Owners)[0]->AsObject();
+		if (TestNotNull(TEXT("owner entry"), Owner.Get()))
+		{
+			TestEqual(TEXT("owner asset path"), Owner->GetStringField(TEXT("asset_path")), FString(TEXT("/Game/Temp/FakeOwner.FakeOwner")));
+			TestEqual(TEXT("owner widget name"), Owner->GetStringField(TEXT("widget_name")), FString(TEXT("EmbA")));
+			TestTrue(TEXT("owner is null"), Owner->GetBoolField(TEXT("null")));
+		}
+	}
+
 	return true;
 }

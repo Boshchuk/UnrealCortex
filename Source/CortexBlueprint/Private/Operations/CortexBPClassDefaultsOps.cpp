@@ -2,6 +2,7 @@
 
 #include "CortexEngineCompat.h"
 #include "Operations/CortexBPAssetOps.h"
+#include "Operations/CortexBPEmbeddedTemplates.h"
 #include "Operations/CortexBPSCSDiagnostics.h"
 #include "CortexAssetFingerprint.h"
 #include "CortexAssetMutationGuard.h"
@@ -320,10 +321,14 @@ namespace
 			TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
 			Entry->SetStringField(TEXT("target"), ItemResult.Target);
 			Entry->SetBoolField(TEXT("success"), ItemResult.Result.bSuccess);
+			// Every item states whether its package was saved; a refused or unwritten item never saves.
+			bool bItemSaved = false;
 			if (ItemResult.Result.Data.IsValid())
 			{
 				Entry->SetObjectField(TEXT("data"), ItemResult.Result.Data);
+				ItemResult.Result.Data->TryGetBoolField(TEXT("saved"), bItemSaved);
 			}
+			Entry->SetBoolField(TEXT("saved"), bItemSaved);
 			if (!ItemResult.Result.ErrorCode.IsEmpty())
 			{
 				Entry->SetStringField(TEXT("error_code"), ItemResult.Result.ErrorCode);
@@ -357,10 +362,26 @@ namespace
 		return FCortexCommandRouter::Error(BatchResult.ErrorCode, BatchResult.ErrorMessage, Data);
 	}
 
+	// A refused request never saves; its error details say so.
+	static FCortexCommandResult WithRefusalUnsaved(FCortexCommandResult Result)
+	{
+		if (!Result.bSuccess)
+		{
+			if (!Result.ErrorDetails.IsValid())
+			{
+				Result.ErrorDetails = MakeShared<FJsonObject>();
+			}
+			Result.ErrorDetails->SetBoolField(TEXT("saved"), false);
+		}
+		return Result;
+	}
+
 	static bool ShouldExposePropertyForDiscovery(const FProperty* Property)
 	{
+		// DisableEditOnTemplate controls instance editing, not the class default: the property is still a
+		// default a migration inventory must see, and its entry carries editable_on_template=false.
 		return Property != nullptr
-			&& !Property->HasAnyPropertyFlags(CPF_Deprecated | CPF_DisableEditOnTemplate)
+			&& !Property->HasAnyPropertyFlags(CPF_Deprecated)
 			&& Property->HasAnyPropertyFlags(CPF_Edit | CPF_BlueprintVisible);
 	}
 
@@ -563,6 +584,12 @@ namespace
 		{
 			return false;
 		}
+		if (!bInheritedOnly && RootProperty->HasAnyPropertyFlags(CPF_DisableEditOnTemplate))
+		{
+			// Settable discovery lists only what set_class_defaults accepts; the setter refuses a property
+			// that is marked instance-only. The inherited and get_class_defaults reads still report it.
+			return false;
+		}
 		if (bInheritedOnly && RootProperty->GetOwnerStruct() == GeneratedClass)
 		{
 			return false;
@@ -736,6 +763,9 @@ namespace
 	{
 		TSharedPtr<FJsonObject> PropertyInfo = MakeShared<FJsonObject>();
 		PropertyInfo->SetStringField(TEXT("type"), Property->GetCPPType());
+		// False means the property is marked DisableEditOnTemplate: it is still a class default, but
+		// set_class_defaults refuses to write it.
+		PropertyInfo->SetBoolField(TEXT("editable_on_template"), !Property->HasAnyPropertyFlags(CPF_DisableEditOnTemplate));
 
 		if (bIncludeValues)
 		{
@@ -1606,7 +1636,7 @@ UObject* FCortexBPClassDefaultsOps::GetBlueprintCDO(UBlueprint* Blueprint, FStri
 	UBlueprintGeneratedClass* GeneratedClass = Cast<UBlueprintGeneratedClass>(Blueprint->GeneratedClass);
 	if (!GeneratedClass)
 	{
-		FKismetEditorUtilities::CompileBlueprint(Blueprint);
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 		GeneratedClass = Cast<UBlueprintGeneratedClass>(Blueprint->GeneratedClass);
 		if (!GeneratedClass)
 		{
@@ -2105,7 +2135,7 @@ FCortexCommandResult FCortexBPClassDefaultsOps::GetClassDefaults(const TSharedPt
 				continue;
 			}
 
-			if (Property->HasAnyPropertyFlags(CPF_Deprecated | CPF_DisableEditOnTemplate))
+			if (Property->HasAnyPropertyFlags(CPF_Deprecated))
 			{
 				continue;
 			}
@@ -2211,7 +2241,7 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 		FCortexCommandResult ParseError;
 		if (!FCortexBatchMutation::ParseRequest(Params, TEXT("asset_path"), Request, ParseError))
 		{
-			return ParseError;
+			return WithRefusalUnsaved(ParseError);
 		}
 
 		return MakeClassDefaultsBatchCommandResult(FCortexBatchMutation::Run(
@@ -2220,6 +2250,13 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 			CommitBatchSetClassDefaults));
 	}
 
+	// Every single-target response states whether the package was saved (a batch reports it per item).
+	// A refusal never saves: the package is left as it was before the request.
+	return WithRefusalUnsaved(SetSingleClassDefaults(Params));
+}
+
+FCortexCommandResult FCortexBPClassDefaultsOps::SetSingleClassDefaults(const TSharedPtr<FJsonObject>& Params)
+{
 	if (Params.IsValid() && Params->HasField(TEXT("expected_fingerprint")))
 	{
 		TSharedPtr<FJsonObject> RequestParams = Params;
@@ -2282,8 +2319,12 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 	bool bCompile = true;
 	Params->TryGetBoolField(TEXT("compile"), bCompile);
 
-	bool bSave = true;
+	// Not saved unless asked: the change stays in memory and the package dirty.
+	bool bSave = false;
 	Params->TryGetBoolField(TEXT("save"), bSave);
+
+	bool bResyncEmbedded = false;
+	Params->TryGetBoolField(TEXT("resync_embedded"), bResyncEmbedded);
 
 	// Echo mode is validated before any mutation so a malformed selector never leaves a partial
 	// write behind. It only controls the response representation; the mutation is identical in every
@@ -2323,6 +2364,9 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 			TEXT("Blueprint generated class is missing"));
 	}
 
+	// Which embedded Widget Blueprint template properties still follow the class default is recorded before the CDO changes.
+	const FCortexBPEmbeddedTemplates::FPreState EmbeddedBefore = FCortexBPEmbeddedTemplates::Capture(Blueprint);
+
 	TSharedPtr<FJsonObject> ResultsObject = MakeShared<FJsonObject>();
 	TArray<FString> ResponseWarnings;
 
@@ -2330,6 +2374,9 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 		FScopedTransaction Transaction(FText::FromString(
 			FString::Printf(TEXT("Cortex: Set Class Defaults on %s"), *Blueprint->GetName())));
 
+		// A refused request rolls every applied value back and leaves the package as dirty as it was.
+		UPackage* TargetPackage = Blueprint->GetOutermost();
+		const bool bPackageWasDirty = TargetPackage->IsDirty();
 		CDO->Modify();
 		struct FAppliedPropertyChange
 		{
@@ -2342,13 +2389,15 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 		};
 		TArray<FAppliedPropertyChange> AppliedChanges;
 
-		const auto RollbackAppliedChanges = [&AppliedChanges, CDO]()
+		const auto RollbackAppliedChanges = [&AppliedChanges, CDO, TargetPackage, bPackageWasDirty]()
 		{
+			bool bAllRestored = true;
 			for (int32 Index = AppliedChanges.Num() - 1; Index >= 0; --Index)
 			{
 				FAppliedPropertyChange& Change = AppliedChanges[Index];
 				if (!Change.Property || !Change.ValuePtr)
 				{
+					bAllRestored = false;
 					continue;
 				}
 
@@ -2360,17 +2409,20 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 
 				if (!Change.PreviousValue.IsValid())
 				{
+					bAllRestored = false;
 					continue;
 				}
 
 				TArray<FString> RestoreWarnings;
-				FCortexSerializer::JsonToProperty(
+				bAllRestored &= FCortexSerializer::JsonToProperty(
 					Change.PreviousValue,
 					Change.Property,
 					Change.ValuePtr,
 					CDO,
 					RestoreWarnings);
 			}
+			// Only a verified rollback returns the package to its previous state; otherwise it stays dirty.
+			TargetPackage->SetDirtyFlag(bPackageWasDirty || !bAllRestored);
 		};
 
 		for (const auto& Entry : (*PropertiesObject)->Values)
@@ -2502,6 +2554,14 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 				Details->SetStringField(TEXT("expected_type"), Property->GetCPPType());
 				Details->SetStringField(TEXT("received_value"), JsonValueToString(JsonValue));
 
+				// The serializer reports the specific reason (for example an invalid FText
+				// descriptor) through the warning channel; surface it instead of a bare mismatch.
+				const FString SetReason = FString::Join(SetWarnings, TEXT("; "));
+				if (!SetReason.IsEmpty())
+				{
+					Details->SetStringField(TEXT("reason"), SetReason);
+				}
+
 				return FCortexCommandRouter::Error(
 					CortexErrorCodes::TypeMismatch,
 					FString::Printf(TEXT("Failed to set property '%s': type mismatch"), *PropertyName),
@@ -2537,7 +2597,7 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 
 	if (bCompile)
 	{
-		FKismetEditorUtilities::CompileBlueprint(Blueprint);
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 		bDidCompile = (Blueprint->Status == BS_UpToDate || Blueprint->Status == BS_UpToDateWithWarnings);
 
 		if (!bDidCompile)
@@ -2574,7 +2634,14 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 
 		FSavePackageArgs SaveArgs;
 		SaveArgs.TopLevelFlags = RF_Standalone;
+		SaveArgs.SaveFlags = SAVE_NoError;
 		bDidSave = UPackage::SavePackage(Package, Blueprint, *PackageFilename, SaveArgs);
+		if (!bDidSave)
+		{
+			ResponseWarnings.Add(FString::Printf(
+				TEXT("Failed to save Blueprint package %s: the class default changes were applied in memory and the package stays dirty"),
+				*Package->GetName()));
+		}
 	}
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -2583,6 +2650,7 @@ FCortexCommandResult FCortexBPClassDefaultsOps::SetClassDefaults(const TSharedPt
 	Data->SetBoolField(TEXT("compiled"), bCompile && bDidCompile);
 	Data->SetBoolField(TEXT("saved"), bSave && bDidSave);
 	Data->SetArrayField(TEXT("compile_errors"), CompileErrors);
+	FCortexBPEmbeddedTemplates::ReportInto(EmbeddedBefore, /*bClassCurrent=*/true, nullptr, bResyncEmbedded, bSave, /*bReportDropped=*/false, Data.ToSharedRef(), ResponseWarnings);
 
 	TArray<TSharedPtr<FJsonValue>> WarningsArray;
 	for (const FString& Warning : ResponseWarnings)

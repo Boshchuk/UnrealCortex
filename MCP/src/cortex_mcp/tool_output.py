@@ -8,7 +8,10 @@ facade owns the public encoding:
 * ``structured``: the same compact text plus the decoded object under ``structuredContent``.
 
 Explicit ``CallToolResult``/image content is passed through untouched, and text that is not
-JSON stays an opaque text block with its original meaning. Response-size telemetry is attributed
+JSON stays an opaque text block with its original meaning. A decoded object that carries a
+non-empty ``_error`` is published with ``isError`` set, and a tool's raised ``UECommandError`` or
+``ConnectionError`` becomes the same canonical failure object instead of escaping as a protocol
+error. Response-size telemetry is attributed
 to the command routed *inside the current invocation* (an invocation-local scope, so concurrent
 async invocations stay isolated and a refusal that routes nothing reports the explicit unknown
 state). This is a registration adapter, not a general plugin framework and not a semantic
@@ -22,14 +25,113 @@ import inspect
 import json
 from typing import Any, Callable
 
+import anyio.to_thread
 from mcp.types import CallToolResult, TextContent
 
 from .response import compact_json
-from .tcp_client import INVOCATION_COMMAND
+from .tcp_client import INVOCATION_COMMAND, UECommandError
 
 _TEXT_MODE = "text"
 _STRUCTURED_MODE = "structured"
 RESPONSE_MODES = (_TEXT_MODE, _STRUCTURED_MODE)
+
+CONNECTION_ERROR_CODE = "CONNECTION_ERROR"
+
+# Envelope keys the failure itself owns: a detail with the same name never overwrites them.
+_RESERVED_ERROR_FIELDS = frozenset({"success", "_error", "_message", "_command"})
+
+
+def canonical_failure(code: str, message: str, details: Any = None) -> dict[str, Any]:
+    """Build the one public failure object: ``success``, ``_error``, ``_message`` and details."""
+    payload: dict[str, Any] = {"success": False, "_error": code, "_message": message}
+    if isinstance(details, dict):
+        for key, value in details.items():
+            if key not in _RESERVED_ERROR_FIELDS:
+                payload[key] = value
+    return payload
+
+
+def static_dry_run_payload(planned: Any, total_steps: int) -> dict[str, Any]:
+    """Successful static dry-run result: a plan that was never applied."""
+    return {
+        "success": True,
+        "applied": False,
+        "dry_run_mode": "static",
+        "planned": planned,
+        "validation": {"ok": True, "errors": []},
+        "total_steps": total_steps,
+    }
+
+
+def static_dry_run_failure(message: str, code: str = "INVALID_FIELD") -> dict[str, Any]:
+    """Static dry-run refusal in the canonical failure shape, with the validation block."""
+    return canonical_failure(
+        code,
+        message,
+        {
+            "applied": False,
+            "dry_run_mode": "static",
+            "validation": {"ok": False, "errors": [message]},
+        },
+    )
+
+
+def failed_step_code(step: Any, fallback: str = "INVALID_OPERATION") -> str:
+    """The native code a failed batch step reported, or the composite's own refusal code."""
+    code = step.get("error_code") if isinstance(step, dict) else None
+    return code if isinstance(code, str) and code else fallback
+
+
+def batch_step_warnings(results: Any) -> list[dict[str, Any]]:
+    """Native warnings of successful batch steps, one entry per step that reported any.
+
+    A composite sends ``batch`` itself, so the per-step ``warnings`` the native router attaches
+    to batch entries would otherwise never reach the caller.
+    """
+    if not isinstance(results, list):
+        return []
+    return [
+        {"step": entry.get("index"), "command": entry.get("command", ""), "warnings": entry["warnings"]}
+        for entry in results
+        if isinstance(entry, dict) and isinstance(entry.get("warnings"), list) and entry["warnings"]
+    ]
+
+
+def undo_contract(
+    label: str,
+    *,
+    asset_creation_covered: bool | None,
+    note: str,
+) -> dict[str, Any]:
+    """Undo block of an executed composite's success response.
+
+    Every composite mutation runs as one labeled ``batch`` transaction, so exactly one undo entry
+    belongs to the call. A static ``dry_run`` response never executes and never carries this block.
+    """
+    return {
+        "entries": 1,
+        "label": label,
+        "asset_creation_covered": asset_creation_covered,
+        "note": note,
+    }
+
+
+def strip_schema_titles(schema: Any) -> Any:
+    """Return a copy of a JSON schema without pydantic's generated ``title`` annotations.
+
+    Titles only restate the property name ("asset_path" -> "Asset Path") and are sent to the
+    model with every tool listing. A property that is itself named ``title`` maps to a schema
+    object, not a string, and is kept.
+    """
+    if isinstance(schema, dict):
+        return {
+            key: strip_schema_titles(value)
+            for key, value in schema.items()
+            if not (key == "title" and isinstance(value, str))
+        }
+    if isinstance(schema, list):
+        return [strip_schema_titles(item) for item in schema]
+    return schema
 
 
 class ToolOutputRegistrar:
@@ -73,11 +175,18 @@ class ToolOutputRegistrar:
             self._server.tool(name=tool_name, description=description, **kwargs)(
                 self._wrap(fn, tool_name)
             )
+            self._strip_registered_schema_titles(tool_name)
             # Mirror FastMCP: the module-local name keeps the raw implementation so
             # direct internal calls keep their existing string contract.
             return fn
 
         return decorator
+
+    def _strip_registered_schema_titles(self, tool_name: str) -> None:
+        tool_manager = self._tool_manager
+        tool = tool_manager.get_tool(tool_name) if tool_manager is not None else None
+        if tool is not None and isinstance(getattr(tool, "parameters", None), dict):
+            tool.parameters = strip_schema_titles(tool.parameters)
 
     def _wrap(self, fn: Callable[..., Any], tool_name: str) -> Callable[..., Any]:
         if inspect.iscoroutinefunction(fn):
@@ -86,7 +195,12 @@ class ToolOutputRegistrar:
             async def async_wrapper(*args, **kwargs) -> CallToolResult:
                 token = INVOCATION_COMMAND.set("")
                 try:
-                    value = await fn(*args, **kwargs)
+                    try:
+                        value = await fn(*args, **kwargs)
+                    except UECommandError as exc:
+                        value = canonical_failure(exc.code, exc.message, exc.details)
+                    except ConnectionError as exc:
+                        value = canonical_failure(CONNECTION_ERROR_CODE, str(exc))
                     routed_command = INVOCATION_COMMAND.get()
                 finally:
                     INVOCATION_COMMAND.reset(token)
@@ -94,14 +208,28 @@ class ToolOutputRegistrar:
 
             return async_wrapper
 
-        @functools.wraps(fn)
-        def sync_wrapper(*args, **kwargs) -> CallToolResult:
+        def invoke(*args, **kwargs) -> tuple[Any, str]:
             token = INVOCATION_COMMAND.set("")
             try:
-                value = fn(*args, **kwargs)
-                routed_command = INVOCATION_COMMAND.get()
+                try:
+                    value = fn(*args, **kwargs)
+                except UECommandError as exc:
+                    value = canonical_failure(exc.code, exc.message, exc.details)
+                except ConnectionError as exc:
+                    value = canonical_failure(CONNECTION_ERROR_CODE, str(exc))
+                return value, INVOCATION_COMMAND.get()
             finally:
                 INVOCATION_COMMAND.reset(token)
+
+        # FastMCP calls a plain function inline on the event loop, so a blocking editor round
+        # trip (up to the 1800 s long-command window) would stop pings and cancellation. The
+        # worker thread runs in a copy of the caller's context; the attribution scope is opened
+        # and read inside it.
+        @functools.wraps(fn)
+        async def sync_wrapper(*args, **kwargs) -> CallToolResult:
+            value, routed_command = await anyio.to_thread.run_sync(
+                functools.partial(invoke, *args, **kwargs)
+            )
             return self._build_result(tool_name, value, routed_command)
 
         return sync_wrapper
@@ -117,6 +245,7 @@ class ToolOutputRegistrar:
         result = CallToolResult(
             content=[TextContent(type="text", text=text)],
             structuredContent=structured,
+            isError=bool(decoded and isinstance(data, dict) and data.get("_error")),
         )
         return self._with_metrics(tool_name, result, text, routed_command)
 

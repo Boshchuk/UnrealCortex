@@ -253,6 +253,89 @@ bool FCortexLevelAddComponentTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FCortexLevelAddComponentNameCollisionTest,
+    "Cortex.Level.Component.AddComponentNameCollision",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FCortexLevelAddComponentNameCollisionTest::RunTest(const FString& Parameters)
+{
+    if (!GEditor)
+    {
+        AddInfo(TEXT("No editor - skipping"));
+        return true;
+    }
+
+    FCortexCommandRouter Router = CreateLevelRouterComponent();
+    const FString ActorName = SpawnActor(Router, TEXT("PointLight"));
+    if (!TestFalse(TEXT("Spawn should succeed"), ActorName.IsEmpty()))
+    {
+        return false;
+    }
+
+    const auto Add = [&Router, &ActorName](const FString& ClassName, const FString& Name)
+    {
+        TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
+        Params->SetStringField(TEXT("actor"), ActorName);
+        Params->SetStringField(TEXT("class"), ClassName);
+        if (!Name.IsEmpty())
+        {
+            Params->SetStringField(TEXT("name"), Name);
+        }
+        return Router.Execute(TEXT("level.add_component"), Params);
+    };
+    const auto ClassOf = [&Router, &ActorName](const FString& Name)
+    {
+        for (const TSharedPtr<FJsonValue>& Value : ListComponents(Router, ActorName))
+        {
+            const TSharedPtr<FJsonObject>* Obj = nullptr;
+            if (Value->TryGetObject(Obj) && Obj && (*Obj)->GetStringField(TEXT("name")) == Name)
+            {
+                return (*Obj)->GetStringField(TEXT("class"));
+            }
+        }
+        return FString();
+    };
+
+    // Unnamed adds of the same class get distinct components instead of re-initialising the first.
+    const FCortexCommandResult FirstDefault = Add(TEXT("SceneComponent"), FString());
+    const FCortexCommandResult SecondDefault = Add(TEXT("SceneComponent"), FString());
+    if (TestTrue(TEXT("Both unnamed adds succeed"), FirstDefault.bSuccess && SecondDefault.bSuccess))
+    {
+        const FString FirstName = FirstDefault.Data->GetStringField(TEXT("name"));
+        const FString SecondName = SecondDefault.Data->GetStringField(TEXT("name"));
+        TestNotEqual(TEXT("Unnamed adds report distinct names"), FirstName, SecondName);
+        TestEqual(TEXT("First unnamed component is still listed"), ClassOf(FirstName), FString(TEXT("SceneComponent")));
+        TestEqual(TEXT("Second unnamed component is listed"), ClassOf(SecondName), FString(TEXT("SceneComponent")));
+    }
+
+    // An explicit name held by another object of the actor is refused, whatever its class.
+    TestTrue(TEXT("Named add succeeds"), Add(TEXT("SceneComponent"), TEXT("Probe")).bSuccess);
+    const FCortexCommandResult OtherClass = Add(TEXT("BoxComponent"), TEXT("Probe"));
+    TestFalse(TEXT("Named add over another class is refused"), OtherClass.bSuccess);
+    TestEqual(TEXT("Other-class refusal is NAME_COLLISION"), OtherClass.ErrorCode, CortexErrorCodes::NameCollision);
+    const FCortexCommandResult SameClass = Add(TEXT("SceneComponent"), TEXT("Probe"));
+    TestFalse(TEXT("Named add over the same class is refused"), SameClass.bSuccess);
+    TestEqual(TEXT("Same-class refusal is NAME_COLLISION"), SameClass.ErrorCode, CortexErrorCodes::NameCollision);
+    TestEqual(TEXT("The existing component keeps its class"), ClassOf(TEXT("Probe")), FString(TEXT("SceneComponent")));
+
+    // A removed component still holds its name until garbage collection: another class is refused,
+    // the same class may reuse it.
+    TSharedPtr<FJsonObject> RemoveParams = MakeShared<FJsonObject>();
+    RemoveParams->SetStringField(TEXT("actor"), ActorName);
+    RemoveParams->SetStringField(TEXT("component"), TEXT("Probe"));
+    TestTrue(TEXT("remove_component succeeds"), Router.Execute(TEXT("level.remove_component"), RemoveParams).bSuccess);
+    const FCortexCommandResult RemovedOtherClass = Add(TEXT("BoxComponent"), TEXT("Probe"));
+    TestFalse(TEXT("Another class cannot take a removed component's name"), RemovedOtherClass.bSuccess);
+    TestEqual(TEXT("Removed-name refusal is NAME_COLLISION"), RemovedOtherClass.ErrorCode, CortexErrorCodes::NameCollision);
+    TestTrue(TEXT("The same class can re-add a removed name"), Add(TEXT("SceneComponent"), TEXT("Probe")).bSuccess);
+    TestEqual(TEXT("Re-added component is listed"), ClassOf(TEXT("Probe")), FString(TEXT("SceneComponent")));
+
+    DeleteActor(Router, ActorName);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FCortexLevelRemoveComponentTest,
     "Cortex.Level.Component.RemoveComponent",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
@@ -831,6 +914,154 @@ bool FCortexLevelListComponentsPropertyMetadataTest::RunTest(const FString& Para
             TestTrue(TEXT("targeted get should return the full omitted property value"),
                 OmittedGetResult.Data->HasField(TEXT("value")));
         }
+    }
+
+    DeleteActor(Router, ActorName);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FCortexLevelComponentClassPropertyPathTest,
+    "Cortex.Level.Component.ComponentClassPropertyPath",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FCortexLevelComponentClassPropertyPathTest::RunTest(const FString& Parameters)
+{
+    if (!GEditor)
+    {
+        AddInfo(TEXT("No editor - skipping"));
+        return true;
+    }
+
+    FCortexCommandRouter Router = CreateLevelRouterComponent();
+    const FString ActorName = SpawnActor(Router, TEXT("PointLight"));
+    if (!TestFalse(TEXT("Spawn should succeed"), ActorName.IsEmpty()))
+    {
+        return true;
+    }
+
+    TSharedPtr<FJsonObject> SetParams = MakeShared<FJsonObject>();
+    SetParams->SetStringField(TEXT("actor"), ActorName);
+    SetParams->SetStringField(TEXT("component"), TEXT("PointLightComponent"));
+    SetParams->SetStringField(TEXT("property"), TEXT("Intensity"));
+    SetParams->SetNumberField(TEXT("value"), 2345.0);
+
+    const FCortexCommandResult SetResult = Router.Execute(TEXT("level.set_component_property"), SetParams);
+    TestTrue(TEXT("set_component_property through the component class should succeed"), SetResult.bSuccess);
+    if (SetResult.bSuccess && SetResult.Data.IsValid())
+    {
+        TestEqual(TEXT("response should report the resolved component instance name"),
+            SetResult.Data->GetStringField(TEXT("component")),
+            FString(TEXT("LightComponent0")));
+    }
+
+    TSharedPtr<FJsonObject> GetParams = MakeShared<FJsonObject>();
+    GetParams->SetStringField(TEXT("actor"), ActorName);
+    GetParams->SetStringField(TEXT("component"), TEXT("UPointLightComponent"));
+    GetParams->SetStringField(TEXT("property"), TEXT("Intensity"));
+
+    const FCortexCommandResult GetResult = Router.Execute(TEXT("level.get_component_property"), GetParams);
+    TestTrue(TEXT("get_component_property through the U-prefixed class should succeed"), GetResult.bSuccess);
+    if (GetResult.bSuccess && GetResult.Data.IsValid())
+    {
+        double Intensity = 0.0;
+        TestTrue(TEXT("Intensity should be present"), GetResult.Data->TryGetNumberField(TEXT("value"), Intensity));
+        TestEqual(TEXT("Intensity should match the class-targeted write"), Intensity, 2345.0);
+    }
+
+    DeleteActor(Router, ActorName);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FCortexLevelComponentAmbiguousClassTest,
+    "Cortex.Level.Component.AmbiguousComponentClassRefused",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FCortexLevelComponentAmbiguousClassTest::RunTest(const FString& Parameters)
+{
+    if (!GEditor)
+    {
+        AddInfo(TEXT("No editor - skipping"));
+        return true;
+    }
+
+    FCortexCommandRouter Router = CreateLevelRouterComponent();
+    const FString ActorName = SpawnActor(Router, TEXT("PointLight"));
+    if (!TestFalse(TEXT("Spawn should succeed"), ActorName.IsEmpty()))
+    {
+        return true;
+    }
+
+    TSharedPtr<FJsonObject> OriginalParams = MakeShared<FJsonObject>();
+    OriginalParams->SetStringField(TEXT("actor"), ActorName);
+    OriginalParams->SetStringField(TEXT("component"), TEXT("LightComponent0"));
+    OriginalParams->SetStringField(TEXT("property"), TEXT("Intensity"));
+
+    const FCortexCommandResult OriginalResult = Router.Execute(TEXT("level.get_component_property"), OriginalParams);
+    TestTrue(TEXT("original component read should succeed"), OriginalResult.bSuccess);
+    double OriginalIntensity = 0.0;
+    if (OriginalResult.bSuccess && OriginalResult.Data.IsValid())
+    {
+        TestTrue(TEXT("original Intensity should be readable"),
+            OriginalResult.Data->TryGetNumberField(TEXT("value"), OriginalIntensity));
+    }
+
+    TSharedPtr<FJsonObject> AddParams = MakeShared<FJsonObject>();
+    AddParams->SetStringField(TEXT("actor"), ActorName);
+    AddParams->SetStringField(TEXT("class"), TEXT("PointLightComponent"));
+    AddParams->SetStringField(TEXT("name"), TEXT("ExtraLight"));
+    const FCortexCommandResult AddResult = Router.Execute(TEXT("level.add_component"), AddParams);
+    TestTrue(TEXT("second PointLightComponent should be added"), AddResult.bSuccess);
+    if (!AddResult.bSuccess)
+    {
+        DeleteActor(Router, ActorName);
+        return true;
+    }
+
+    TSharedPtr<FJsonObject> SetParams = MakeShared<FJsonObject>();
+    SetParams->SetStringField(TEXT("actor"), ActorName);
+    SetParams->SetStringField(TEXT("component"), TEXT("PointLightComponent"));
+    SetParams->SetStringField(TEXT("property"), TEXT("Intensity"));
+    SetParams->SetNumberField(TEXT("value"), 999.0);
+
+    const FCortexCommandResult SetResult = Router.Execute(TEXT("level.set_component_property"), SetParams);
+    TestFalse(TEXT("ambiguous component class must refuse the write"), SetResult.bSuccess);
+    TestEqual(TEXT("ambiguous component class should report AMBIGUOUS_COMPONENT"),
+        SetResult.ErrorCode, FString(TEXT("AMBIGUOUS_COMPONENT")));
+
+    const TArray<TSharedPtr<FJsonValue>>* Candidates = nullptr;
+    if (TestTrue(TEXT("ambiguity should list candidate instance names"),
+        SetResult.ErrorDetails.IsValid()
+            && SetResult.ErrorDetails->TryGetArrayField(TEXT("candidates"), Candidates)
+            && Candidates != nullptr))
+    {
+        TestEqual(TEXT("both same-class components should be listed"), Candidates->Num(), 2);
+        bool bSawOriginal = false;
+        bool bSawExtra = false;
+        for (const TSharedPtr<FJsonValue>& Candidate : *Candidates)
+        {
+            FString CandidateName;
+            if (Candidate.IsValid() && Candidate->TryGetString(CandidateName))
+            {
+                bSawOriginal |= CandidateName == TEXT("LightComponent0");
+                bSawExtra |= CandidateName == TEXT("ExtraLight");
+            }
+        }
+        TestTrue(TEXT("candidates should name the original light component"), bSawOriginal);
+        TestTrue(TEXT("candidates should name the added light component"), bSawExtra);
+    }
+
+    const FCortexCommandResult AfterResult = Router.Execute(TEXT("level.get_component_property"), OriginalParams);
+    TestTrue(TEXT("component read after the refusal should succeed"), AfterResult.bSuccess);
+    if (AfterResult.bSuccess && AfterResult.Data.IsValid())
+    {
+        double AfterIntensity = 0.0;
+        TestTrue(TEXT("Intensity after the refusal should be readable"),
+            AfterResult.Data->TryGetNumberField(TEXT("value"), AfterIntensity));
+        TestEqual(TEXT("refused ambiguity must not write the property"), AfterIntensity, OriginalIntensity);
     }
 
     DeleteActor(Router, ActorName);

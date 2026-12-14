@@ -4,10 +4,28 @@ import json
 import logging
 
 from cortex_mcp.tcp_client import UEConnection
+from cortex_mcp.tool_output import (
+    CONNECTION_ERROR_CODE,
+    batch_step_warnings,
+    canonical_failure,
+    failed_step_code,
+    static_dry_run_failure,
+    static_dry_run_payload,
+    undo_contract,
+)
 
 logger = logging.getLogger(__name__)
 
 _VALID_OPS = {"spawn", "modify", "delete", "duplicate", "attach", "detach"}
+
+_MAX_BATCH_SIZE = 200
+
+
+def _oversize_message(total_steps):
+    return (
+        f"Batch expands to {total_steps} commands, exceeding limit of "
+        f"{_MAX_BATCH_SIZE}. Split into smaller batches."
+    )
 
 
 def _check_ref(ref, defined_ids, op_index):
@@ -43,9 +61,13 @@ def _validate_level_batch_spec(operations):
 
     # Collect all ids in one pass to detect duplicates.
     all_ids = []
-    for op in operations:
+    for i, op in enumerate(operations):
+        if not isinstance(op, dict):
+            raise ValueError(f"Operation at index {i} must be an object")
         op_id = op.get("id")
-        if op_id:
+        if op_id is not None:
+            if not isinstance(op_id, str) or not op_id:
+                raise ValueError(f"Operation at index {i} 'id' must be a non-empty string")
             all_ids.append(op_id)
     if len(all_ids) != len(set(all_ids)):
         seen = set()
@@ -60,16 +82,67 @@ def _validate_level_batch_spec(operations):
         if "op" not in op:
             raise ValueError(f"Operation at index {i} missing 'op' field")
         op_type = op["op"]
-        if op_type not in _VALID_OPS:
+        if not isinstance(op_type, str) or op_type not in _VALID_OPS:
             raise ValueError(f"Operation at index {i} has unknown op type: '{op_type}'")
 
         # Validate actor field is non-empty where required.
         if op_type != "spawn" and "actor" in op and not op["actor"]:
             raise ValueError(f"Operation at index {i} has empty 'actor' field")
 
+        for field in (
+            "actor",
+            "parent",
+            "label",
+            "folder",
+            "data_layer",
+            "confirm_class",
+            "socket",
+            "material",
+            "mesh",
+            "anchor",
+        ):
+            if field in op and not isinstance(op[field], str):
+                raise ValueError(f"Operation at index {i} '{field}' must be a string")
+        if "properties" in op and not isinstance(op["properties"], dict):
+            raise ValueError(f"Operation at index {i} properties must be an object")
+        if "transform" in op and not isinstance(op["transform"], dict):
+            raise ValueError(f"Operation at index {i} transform must be an object")
+        for field in ("tags",):
+            if field in op and not isinstance(op[field], list):
+                raise ValueError(f"Operation at index {i} {field} must be an array")
+        for field in ("location", "rotation", "scale", "offset"):
+            if field in op:
+                value = op[field]
+                if (
+                    not isinstance(value, list)
+                    or len(value) != 3
+                    or any(
+                        isinstance(component, bool)
+                        or not isinstance(component, (int, float))
+                        for component in value
+                    )
+                ):
+                    raise ValueError(
+                        f"Operation at index {i} {field} must be an array of 3 numbers"
+                    )
+
         if op_type == "spawn":
             if "class" not in op:
                 raise ValueError(f"Spawn operation at index {i} missing 'class' field")
+            if not isinstance(op["class"], str) or not op["class"].strip():
+                raise ValueError(
+                    f"Spawn operation at index {i} 'class' must be a non-empty string"
+                )
+            if "anchor" in op and op["anchor"] not in {
+                "pivot",
+                "center",
+                "bottom_center",
+                "top_center",
+            }:
+                raise ValueError(
+                    f"Spawn operation at index {i} 'anchor' must be one of: "
+                    "pivot, center, bottom_center, top_center"
+                )
         elif op_type == "modify":
             if "actor" not in op:
                 raise ValueError(f"Modify operation at index {i} missing 'actor' field")
@@ -144,6 +217,11 @@ def _append_property_command(commands, actor_ref, prop_path, value):
         )
 
 
+def _planned_level(operations, save):
+    """Describe the operations and save step a real level_compose call would execute."""
+    return {"operations": operations, "save": bool(save)}
+
+
 def _build_level_batch_commands(operations, save):
     """Translate level batch spec into TCP batch commands.
 
@@ -169,7 +247,7 @@ def _build_level_batch_commands(operations, save):
 
         if op_type == "spawn":
             spawn_params = {"class_name": op["class"]}
-            for field in ("location", "rotation", "scale", "label", "mesh", "material"):
+            for field in ("location", "rotation", "scale", "label", "mesh", "material", "anchor"):
                 if field in op:
                     spawn_params[field] = op[field]
             commands.append({"command": "level.spawn_actor", "params": spawn_params})
@@ -277,6 +355,7 @@ def register_level_composite_tools(mcp, connection: UEConnection):
         operations: list[dict],
         stop_on_error: bool = False,
         save: bool = True,
+        dry_run: bool = False,
     ) -> str:
         """Execute a batch of level operations in a single round-trip.
 
@@ -289,7 +368,7 @@ def register_level_composite_tools(mcp, connection: UEConnection):
           spawn   - create a new actor
             Required: class (str)
             Optional: id, label, location, rotation, scale, mesh, material,
-                      folder, tags, properties
+                      anchor (pivot|center|bottom_center|top_center), folder, tags, properties
 
           modify  - update an existing actor
             Required: actor (label or $ops[id].name)
@@ -319,51 +398,66 @@ def register_level_composite_tools(mcp, connection: UEConnection):
             operations=[
                 {"op": "spawn", "id": "body", "class": "StaticMeshActor", "label": "Hull"},
                 {"op": "spawn", "id": "light", "class": "PointLight",
-                 "properties": {"PointLightComponent0.Intensity": 5000}},
+                 "properties": {"PointLightComponent.Intensity": 5000}},
                 {"op": "attach", "actor": "$ops[light].name", "parent": "$ops[body].name"},
                 {"op": "modify", "actor": "OldLight", "folder": "Lighting/Deprecated"},
             ]
+
+        Component property keys: "<component>.<property>". <component> is either a
+        component instance name from level.list_components (for example LightComponent0)
+        or an unambiguous component class name (PointLightComponent, optionally
+        UPointLightComponent). Use level.list_components(include_properties=true) for
+        each component's name, class and a bounded editable-property sample, and
+        level.describe_class for the full property list of a component class. When two
+        components of the same class exist, pass an instance name; a class key refuses
+        with AMBIGUOUS_COMPONENT instead of guessing.
 
         stop_on_error: set True when operations reference each other via $ops[] refs
                        (a failed spawn will make dependent attach/modify ops fail anyway).
                        Leave False for independent bulk modifications.
 
         save: call save_level at end of batch (default True).
+
+        dry_run: static validation only: returns the planned operations and save step
+                 without spawning or modifying anything, and never returns verification.
         """
         try:
             _validate_level_batch_spec(operations)
         except ValueError as exc:
-            return json.dumps({"success": False, "error": f"Invalid spec: {exc}"})
+            message = f"Invalid spec: {exc}"
+            if dry_run:
+                return json.dumps(static_dry_run_failure(message))
+            return json.dumps(canonical_failure("INVALID_FIELD", message))
 
         commands, _id_to_step, step_to_op_info = _build_level_batch_commands(operations, save)
         total_steps = len(commands)
 
-        max_batch_size = 200
-        if total_steps > max_batch_size:
-            return json.dumps(
-                {
-                    "success": False,
-                    "error": (
-                        f"Batch expands to {total_steps} commands, exceeding limit of "
-                        f"{max_batch_size}. Split into smaller batches."
-                    ),
-                }
-            )
+        if total_steps > _MAX_BATCH_SIZE:
+            message = _oversize_message(total_steps)
+            if dry_run:
+                return json.dumps(
+                    static_dry_run_failure(message, code="INVALID_OPERATION"), indent=2
+                )
+            return json.dumps(canonical_failure("INVALID_OPERATION", message))
 
+        if dry_run:
+            planned = _planned_level(operations, save)
+            return json.dumps(static_dry_run_payload(planned, total_steps), indent=2)
+
+        label = f"Cortex: Compose Level ({len(operations)} operations)"
         timeout = max(60, len(commands) * 2)
         try:
             batch_result = connection.send_command(
                 "batch",
                 {
                     "stop_on_error": stop_on_error,
+                    "label": label,
                     "commands": commands,
                 },
                 timeout=timeout,
             )
-        except RuntimeError as exc:
-            return json.dumps({"success": False, "error": str(exc)})
         except (ConnectionError, TimeoutError, OSError) as exc:
-            return json.dumps({"success": False, "error": f"Connection error: {exc}"})
+            return json.dumps(canonical_failure(CONNECTION_ERROR_CODE, str(exc)))
 
         batch_data = batch_result.get("data", {})
         results = batch_data.get("results", [])
@@ -401,25 +495,40 @@ def register_level_composite_tools(mcp, connection: UEConnection):
                 )
 
         if failed_steps:
+            first_failure = failed_steps[0]
             return json.dumps(
-                {
-                    "success": False,
-                    "completed_steps": completed_count,
-                    "total_steps": total_steps,
-                    "spawned_actors": spawned_actors,
-                    "failed_steps": failed_steps,
-                },
+                canonical_failure(
+                    failed_step_code(first_failure),
+                    f"{len(failed_steps)} of {total_steps} steps failed; first: "
+                    f"{first_failure.get('command', '?')} - "
+                    f"{first_failure.get('error', 'Unknown error')}",
+                    {
+                        "completed_steps": completed_count,
+                        "total_steps": total_steps,
+                        "spawned_actors": spawned_actors,
+                        "failed_steps": failed_steps,
+                    },
+                ),
                 indent=2,
             )
 
-        return json.dumps(
-            {
-                "success": True,
-                "actor_count": len(spawned_actors),
-                "spawned_actors": spawned_actors,
-                "total_steps": total_steps,
-                "completed_steps": completed_count,
-                "total_timing_ms": batch_data.get("total_timing_ms", 0),
-            },
-            indent=2,
-        )
+        response = {
+            "success": True,
+            "actor_count": len(spawned_actors),
+            "spawned_actors": spawned_actors,
+            "total_steps": total_steps,
+            "completed_steps": completed_count,
+            "total_timing_ms": batch_data.get("total_timing_ms", 0),
+            "undo": undo_contract(
+                label,
+                asset_creation_covered=None,
+                note=(
+                    "One undo reverts this call's actor operations. No asset is created; a "
+                    "level already saved to disk is not rolled back."
+                ),
+            ),
+        }
+        warnings = batch_step_warnings(results)
+        if warnings:
+            response["warnings"] = warnings
+        return json.dumps(response, indent=2)

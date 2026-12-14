@@ -1,8 +1,10 @@
 """MCP composite tool for impact analysis before breaking changes."""
 
+import json
 import logging
 from cortex_mcp.response import format_response
 from cortex_mcp.tcp_client import UEConnection
+from cortex_mcp.tool_output import CONNECTION_ERROR_CODE, canonical_failure
 
 logger = logging.getLogger(__name__)
 
@@ -86,11 +88,14 @@ def register_reflect_impact_tools(mcp, connection: UEConnection):
     ) -> str:
         """Use when you need a complete risk assessment before a breaking change.
 
-        Prefer this over manually calling get_referencers + query_usages: it orchestrates discovery
+        Prefer this over manually calling reflect_cmd(command="get_referencers", ...) + reflect_cmd(command="find_usages", ...): it orchestrates discovery
         and applies risk scoring. `change_type` is 'removed_function', 'removed_class',
         'changed_property', 'removed_interface' or 'changed_hierarchy'; `deep_scan=true` loads
-        unloaded Blueprints for fuller coverage; `path_filter` scopes the analysis. For simple asset
-        dependency checks use `get_referencers` instead.
+        unloaded Blueprints for fuller coverage; `path_filter` scopes the analysis. `target_class`
+        accepts a native class name or any form of a Blueprint class: the package path
+        (`/Game/Dir/BP_Foo`), the object path (`/Game/Dir/BP_Foo.BP_Foo`) or the generated class
+        path (`/Game/Dir/BP_Foo.BP_Foo_C`). For simple asset
+        dependency checks use `reflect_cmd(command="get_referencers", params={"asset_path": ...})`.
 
         Returns a summary plus affected Blueprints grouped by risk with usage details, and
         not_scanned metadata when coverage is partial.
@@ -145,7 +150,9 @@ def register_reflect_impact_tools(mcp, connection: UEConnection):
             not_scanned_data = usages_data.get("not_scanned", {})
             not_scanned_count = int(not_scanned_data.get("count", 0) or 0)
             recommendation = _build_recommendation(total_affected, by_risk, symbol)
-            scan_coverage = "complete" if not_scanned_count == 0 else "partial"
+            # The native reader owns coverage: it knows whether the budget, an unloaded candidate, or a load
+            # failure left a candidate uninspected, and its message names the widening parameter.
+            scan_coverage = usages_data.get("coverage", "partial")
 
             result = {
                 "summary": {
@@ -162,14 +169,13 @@ def register_reflect_impact_tools(mcp, connection: UEConnection):
             }
 
             if not_scanned_count > 0:
-                not_scanned_paths = not_scanned_data.get("paths", [])
                 result["not_scanned"] = {
                     "count": not_scanned_count,
-                    "reason": "Blueprints not loaded. Use deep_scan=true for full coverage.",
-                    "paths": not_scanned_paths[:10],
-                    "paths_truncated": len(not_scanned_paths) > 10,
+                    "reason": usages_data.get("coverage_message", "Coverage is partial."),
+                    "paths": not_scanned_data.get("paths", []),
+                    "paths_truncated": bool(not_scanned_data.get("paths_truncated", False)),
                 }
 
             return format_response(result, "impact_analysis")
-        except (ConnectionError, RuntimeError) as e:
-            return f"Error: {e}"
+        except ConnectionError as e:
+            return json.dumps(canonical_failure(CONNECTION_ERROR_CODE, str(e)))

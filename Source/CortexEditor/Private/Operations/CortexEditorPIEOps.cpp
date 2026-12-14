@@ -1,11 +1,106 @@
 #include "Operations/CortexEditorPIEOps.h"
+#include "Operations/CortexEditorCursorOps.h"
+#include "Operations/CortexEditorBlueprintDebuggerOps.h"
 #include "CortexEditorPIEState.h"
 #include "CortexEditorModule.h"
 #include "CortexCommandRouter.h"
 #include "Editor.h"
 #include "Editor/EditorEngine.h"
+#include "Engine/Blueprint.h"
 #include "LevelEditor.h"
 #include "Containers/Ticker.h"
+#include "Settings/LevelEditorPlaySettings.h"
+#include "UObject/Package.h"
+#include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectIterator.h"
+
+namespace
+{
+/** PIE transitions report their result only through the deferred callback; without one the caller could never learn it. */
+FCortexCommandResult MissingCallbackError(const TCHAR* Command)
+{
+	return FCortexCommandRouter::Error(
+		CortexErrorCodes::InvalidOperation,
+		FString::Printf(TEXT("%s requires a deferred response callback and cannot run inside core.batch"), Command));
+}
+
+enum class ECortexPIELaunchMode : uint8
+{
+	SelectedViewport,
+	NewWindow,
+};
+
+/** Reads `mode`: selected_viewport (default) or new_window. Any other value is refused before PIE state changes. */
+bool TryReadLaunchMode(const TSharedPtr<FJsonObject>& Params, ECortexPIELaunchMode& OutMode, FCortexCommandResult& OutError)
+{
+	OutMode = ECortexPIELaunchMode::SelectedViewport;
+	if (!Params.IsValid() || !Params->HasField(TEXT("mode")))
+	{
+		return true;
+	}
+
+	FString Mode;
+	if (!Params->TryGetStringField(TEXT("mode"), Mode))
+	{
+		OutError = FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("mode must be a string: selected_viewport or new_window"));
+		return false;
+	}
+	if (Mode == TEXT("selected_viewport"))
+	{
+		return true;
+	}
+	if (Mode == TEXT("new_window"))
+	{
+		OutMode = ECortexPIELaunchMode::NewWindow;
+		return true;
+	}
+
+	OutError = FCortexCommandRouter::Error(
+		CortexErrorCodes::InvalidField,
+		FString::Printf(TEXT("Invalid mode: %s (expected selected_viewport or new_window)"), *Mode));
+	return false;
+}
+
+/** One loaded Blueprint that would stop Play in Editor at a modal engine prompt. */
+struct FPIEPreflightBlueprint
+{
+	FString AssetPath;
+	FString Name;
+};
+
+/**
+ * The engine's pre-play pass opens a modal "Blueprints have compile errors" dialog for every loaded Blueprint in
+ * BS_Error (PlayLevel.cpp: ResolveDirtyBlueprints collects them, ShowCompilationErrorsDialog asks the user). A modal
+ * dialog runs a nested message loop on the game thread, so the queued play session never reaches its callback and the
+ * deferred response never arrives - the client times out and every later command stalls behind the same game thread.
+ * Collecting them first lets start_pie refuse instead of entering that state.
+ */
+void CollectPIEPreflightBlueprints(TArray<FPIEPreflightBlueprint>& OutBlueprints)
+{
+	OutBlueprints.Reset();
+	for (TObjectIterator<UBlueprint> It; It; ++It)
+	{
+		const UBlueprint* Blueprint = *It;
+		if (Blueprint == nullptr || !IsValid(Blueprint) || Blueprint->HasAnyFlags(RF_ClassDefaultObject))
+		{
+			continue;
+		}
+		if (Blueprint->Status != BS_Error)
+		{
+			continue;
+		}
+		FPIEPreflightBlueprint& Entry = OutBlueprints.AddDefaulted_GetRef();
+		Entry.AssetPath = Blueprint->GetPathName();
+		Entry.Name = Blueprint->GetName();
+	}
+	OutBlueprints.Sort([](const FPIEPreflightBlueprint& Left, const FPIEPreflightBlueprint& Right)
+	{
+		return Left.AssetPath < Right.AssetPath;
+	});
+}
+}
 
 FCortexCommandResult FCortexEditorPIEOps::GetPIEState(const FCortexEditorPIEState& PIEState)
 {
@@ -13,6 +108,7 @@ FCortexCommandResult FCortexEditorPIEOps::GetPIEState(const FCortexEditorPIEStat
 	Data->SetStringField(TEXT("state"), FCortexEditorPIEState::StateToString(PIEState.GetState()));
 	Data->SetBoolField(TEXT("is_active"), PIEState.IsActive());
 	Data->SetBoolField(TEXT("is_transition"), PIEState.IsInTransition());
+	FCortexEditorCursorOps::WritePIEWindowDiagnostics(Data, FCortexEditorCursorOps::InspectPIEWindowState());
 	return FCortexCommandRouter::Success(Data);
 }
 
@@ -21,6 +117,20 @@ FCortexCommandResult FCortexEditorPIEOps::StartPIE(
 	const TSharedPtr<FJsonObject>& Params,
 	FDeferredResponseCallback DeferredCallback)
 {
+	ECortexPIELaunchMode LaunchMode = ECortexPIELaunchMode::SelectedViewport;
+	FCortexCommandResult ModeError;
+	if (!TryReadLaunchMode(Params, LaunchMode, ModeError))
+	{
+		return ModeError;
+	}
+
+	bool bDisableBlueprintBreakpoints = false;
+	if (!FCortexEditorBlueprintDebuggerOps::TryReadBoolParam(
+			Params, TEXT("disable_blueprint_breakpoints"), false, bDisableBlueprintBreakpoints, ModeError))
+	{
+		return ModeError;
+	}
+
 	if (GEditor == nullptr)
 	{
 		return FCortexCommandRouter::Error(
@@ -56,25 +166,77 @@ FCortexCommandResult FCortexEditorPIEOps::StartPIE(
 			Data);
 	}
 
-	if (DeferredCallback)
+	if (!DeferredCallback)
 	{
-		// ID unused: PIE lifecycle completes all general callbacks via broadcast
-		const uint32 CallbackId = PIEState.RegisterPendingCallback(MoveTemp(DeferredCallback));
-		(void)CallbackId;
+		return MissingCallbackError(TEXT("start_pie"));
+	}
+
+	// Refuse before anything is queued or any callback is registered: the engine would otherwise stop at its modal
+	// compile-errors prompt inside PlayInEditor and never complete the deferred response.
+	TArray<FPIEPreflightBlueprint> ErroredBlueprints;
+	CollectPIEPreflightBlueprints(ErroredBlueprints);
+	if (ErroredBlueprints.Num() > 0)
+	{
+		constexpr int32 MaxNamedInMessage = 5;
+		TArray<FString> Named;
+		for (int32 Index = 0; Index < ErroredBlueprints.Num() && Index < MaxNamedInMessage; ++Index)
+		{
+			Named.Add(ErroredBlueprints[Index].AssetPath);
+		}
+
+		TArray<TSharedPtr<FJsonValue>> Entries;
+		Entries.Reserve(ErroredBlueprints.Num());
+		for (const FPIEPreflightBlueprint& Blueprint : ErroredBlueprints)
+		{
+			TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("asset_path"), Blueprint.AssetPath);
+			Entry->SetStringField(TEXT("name"), Blueprint.Name);
+			Entries.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+
+		TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+		Details->SetNumberField(TEXT("count"), ErroredBlueprints.Num());
+		Details->SetArrayField(TEXT("blueprints"), Entries);
+
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::CompileFailed,
+			FString::Printf(
+				TEXT("%d loaded Blueprint(s) have compile errors, and Play in Editor would stop at the engine's modal compile-errors prompt: %s%s. Compile or fix them (blueprint.compile) before start_pie."),
+				ErroredBlueprints.Num(),
+				*FString::Join(Named, TEXT(", ")),
+				ErroredBlueprints.Num() > MaxNamedInMessage ? TEXT(", ...") : TEXT("")),
+			Details);
+	}
+
+	// ID unused: PIE lifecycle completes all general callbacks via broadcast
+	const uint32 CallbackId = PIEState.RegisterPendingCallback(MoveTemp(DeferredCallback));
+	(void)CallbackId;
+
+	// Every refusal is behind us. The persisted breakpoints are the user's, so they are only changed for a
+	// session that really starts; an enabled one would stop the game thread and stall the deferred response.
+	if (bDisableBlueprintBreakpoints)
+	{
+		const TArray<FString> Disabled = FCortexEditorBlueprintDebuggerOps::DisableAllBreakpoints();
+		UE_LOG(LogCortexEditor, Log, TEXT("start_pie disabled %d Blueprint breakpoint(s)"), Disabled.Num());
 	}
 
 	FRequestPlaySessionParams RequestParams;
-	FString Mode = TEXT("selected_viewport");
-	if (Params.IsValid())
-	{
-		Params->TryGetStringField(TEXT("mode"), Mode);
-	}
-	if (Mode == TEXT("selected_viewport"))
+	if (LaunchMode == ECortexPIELaunchMode::SelectedViewport)
 	{
 		FLevelEditorModule& LevelEditorModule = FModuleManager::Get().GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
 		RequestParams.DestinationSlateViewport = LevelEditorModule.GetFirstActiveViewport();
 	}
+	else
+	{
+		// Floating PIE window: no destination viewport, so the engine creates its own window. The play mode
+		// is set on a per-request copy of the play settings; the user's persisted last-executed mode stays.
+		ULevelEditorPlaySettings* FloatingSettings = DuplicateObject<ULevelEditorPlaySettings>(
+			GetDefault<ULevelEditorPlaySettings>(), GetTransientPackage());
+		FloatingSettings->LastExecutedPlayModeType = PlayMode_InEditorFloating;
+		RequestParams.EditorPlaySettings = FloatingSettings;
+	}
 
+	PIEState.HoldCPUThrottleBypass();
 	PIEState.SetState(ECortexPIEState::Starting);
 	GEditor->RequestPlaySession(RequestParams);
 
@@ -107,12 +269,13 @@ FCortexCommandResult FCortexEditorPIEOps::StopPIE(
 			TEXT("PIE is not running. Call start_pie first."));
 	}
 
-	if (DeferredCallback)
+	if (!DeferredCallback)
 	{
-		// ID unused: PIE lifecycle completes all general callbacks via broadcast
-		const uint32 CallbackId = PIEState.RegisterPendingCallback(MoveTemp(DeferredCallback));
-		(void)CallbackId;
+		return MissingCallbackError(TEXT("stop_pie"));
 	}
+	// ID unused: PIE lifecycle completes all general callbacks via broadcast
+	const uint32 CallbackId = PIEState.RegisterPendingCallback(MoveTemp(DeferredCallback));
+	(void)CallbackId;
 
 	PIEState.SetState(ECortexPIEState::Stopping);
 	GEditor->RequestEndPlayMap();
@@ -181,6 +344,21 @@ FCortexCommandResult FCortexEditorPIEOps::RestartPIE(
 	const TSharedPtr<FJsonObject>& Params,
 	FDeferredResponseCallback DeferredCallback)
 {
+	ECortexPIELaunchMode LaunchMode = ECortexPIELaunchMode::SelectedViewport;
+	FCortexCommandResult ModeError;
+	if (!TryReadLaunchMode(Params, LaunchMode, ModeError))
+	{
+		return ModeError;
+	}
+
+	// Validate the option up front so a bad value is refused before PIE is stopped; StartPIE applies it.
+	bool bDisableBlueprintBreakpoints = false;
+	if (!FCortexEditorBlueprintDebuggerOps::TryReadBoolParam(
+			Params, TEXT("disable_blueprint_breakpoints"), false, bDisableBlueprintBreakpoints, ModeError))
+	{
+		return ModeError;
+	}
+
 	if (GEditor == nullptr)
 	{
 		return FCortexCommandRouter::Error(
@@ -200,6 +378,10 @@ FCortexCommandResult FCortexEditorPIEOps::RestartPIE(
 			CortexErrorCodes::PIENotActive,
 			TEXT("PIE is not running. Call start_pie first."));
 	}
+	if (!DeferredCallback)
+	{
+		return MissingCallbackError(TEXT("restart_pie"));
+	}
 
 	PIEState.SetState(ECortexPIEState::Stopping);
 	GEditor->RequestEndPlayMap();
@@ -215,10 +397,14 @@ FCortexCommandResult FCortexEditorPIEOps::RestartPIE(
 
 			if (PIEStatePtr->GetState() == ECortexPIEState::Stopped)
 			{
+				// StartPIE can refuse synchronously (compile errors, editor not ready, a PIE transition). The callback is
+				// moved into that call, so keep a copy to answer the refusal; otherwise it is dropped and the client waits
+				// for a response that never arrives (issue 341).
+				FDeferredResponseCallback RefusalCallback = Callback;
 				const FCortexCommandResult StartResult = FCortexEditorPIEOps::StartPIE(*PIEStatePtr, Params, MoveTemp(Callback));
-				if (!StartResult.bIsDeferred && Callback)
+				if (!StartResult.bIsDeferred && RefusalCallback)
 				{
-					Callback(StartResult);
+					RefusalCallback(StartResult);
 				}
 				return false;
 			}

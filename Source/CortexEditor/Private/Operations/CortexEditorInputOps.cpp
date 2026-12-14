@@ -1,8 +1,17 @@
 #include "Operations/CortexEditorInputOps.h"
 #include "CortexEditorPIEState.h"
+#include "Operations/CortexEditorCursorOps.h"
 #include "CortexCommandRouter.h"
+#include "EnhancedActionKeyMapping.h"
 #include "EnhancedInputSubsystems.h"
+#include "EnhancedPlayerInput.h"
 #include "Editor.h"
+#include "Framework/Application/SlateUser.h"
+#include "Framework/Commands/UICommandInfo.h"
+#include "Kismet2/DebuggerCommands.h"
+#include "Input/HittestGrid.h"
+#include "Layout/WidgetPath.h"
+#include "Widgets/SWindow.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
 #include "InputAction.h"
@@ -10,6 +19,7 @@
 #include "InputCoreTypes.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Containers/Ticker.h"
+#include "Misc/PackageName.h"
 #include "Widgets/SViewport.h"
 
 namespace
@@ -140,7 +150,7 @@ bool DispatchMouseButtonEvent(const FKey& Button, const FVector2D& ScreenPos, EI
 	}
 
 	const FPointerEvent PointerEvent(
-		FSlateApplication::Get().GetUserIndexForKeyboard(),
+		FSlateApplication::Get().GetUserIndexForMouse(),
 		FSlateApplicationBase::CursorPointerIndex,
 		ScreenPos,
 		ScreenPos,
@@ -172,7 +182,7 @@ bool DispatchMouseMove(const FVector2D& ScreenPos)
 
 	const FVector2D LastPos = FSlateApplication::Get().GetCursorPos();
 	const FPointerEvent PointerEvent(
-		FSlateApplication::Get().GetUserIndexForKeyboard(),
+		FSlateApplication::Get().GetUserIndexForMouse(),
 		FSlateApplicationBase::CursorPointerIndex,
 		ScreenPos,
 		LastPos,
@@ -182,6 +192,80 @@ bool DispatchMouseMove(const FVector2D& ScreenPos)
 		FSlateApplication::Get().GetModifierKeys());
 
 	return FSlateApplication::Get().ProcessMouseMoveEvent(PointerEvent);
+}
+
+/** Defined after the hit-testing helpers below; a click schedules its release from here. */
+bool DispatchDirectMouseButton(const FVector2D& ScreenPos, const FKey& Button, const EInputEvent EventType, bool& bOutHandled);
+
+/**
+ * Releases a click on a later core-ticker tick. A table row captures the mouse in OnMouseButtonDown and runs its
+ * selection and item-click delegate only from OnMouseButtonUp while it still holds the capture, so a press and a
+ * release dispatched inside one call never select. The ticker keeps the event ordering of a real click.
+ * With a client callback the answer waits for the release and reports press_handled and release_handled; without
+ * one (a sequence step) the caller already answered with the press result.
+ */
+void ScheduleMouseRelease(
+	const TSharedPtr<FCortexEditorPIEState>& PIEState,
+	const FVector2D ScreenPos,
+	const FKey Button,
+	const bool bDirectRoute,
+	const bool bPressHandled,
+	const TSharedPtr<FJsonObject>& Data,
+	const uint32 CallbackId,
+	const bool bHasCallback,
+	const float DelaySeconds)
+{
+	const TWeakPtr<FCortexEditorPIEState> WeakPIE = PIEState;
+	const TSharedRef<FThreadSafeBool> CancelToken = PIEState->GetInputCancelToken();
+	const FTSTicker::FDelegateHandle Handle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateLambda([
+			ScreenPos,
+			Button,
+			bDirectRoute,
+			bPressHandled,
+			Data,
+			CallbackId,
+			bHasCallback,
+			WeakPIE,
+			CancelToken
+		](float) -> bool
+		{
+			if (*CancelToken)
+			{
+				return false;
+			}
+			const TSharedPtr<FCortexEditorPIEState> PIE = WeakPIE.Pin();
+			if (!PIE.IsValid() || !PIE->IsActive() || !FSlateApplication::IsInitialized())
+			{
+				// The session ended between the press and the release; its cancellation owns the pending reply.
+				return false;
+			}
+
+			bool bReleaseHandled = false;
+			if (bDirectRoute)
+			{
+				bool bHandled = false;
+				DispatchDirectMouseButton(ScreenPos, Button, IE_Released, bHandled);
+				bReleaseHandled = bHandled;
+			}
+			else
+			{
+				bReleaseHandled = DispatchMouseButtonEvent(Button, ScreenPos, IE_Released);
+			}
+
+			if (bHasCallback && Data.IsValid())
+			{
+				Data->SetBoolField(TEXT("press_handled"), bPressHandled);
+				Data->SetBoolField(TEXT("release_handled"), bReleaseHandled);
+				FCortexCommandResult Final;
+				Final.bSuccess = true;
+				Final.Data = Data;
+				PIE->CompletePendingInputCallback(CallbackId, Final);
+			}
+			return false;
+		}),
+		DelaySeconds);
+	PIEState->RegisterInputTickerHandle(Handle);
 }
 
 bool DispatchMouseScroll(const FVector2D& ScreenPos, float Delta)
@@ -194,7 +278,7 @@ bool DispatchMouseScroll(const FVector2D& ScreenPos, float Delta)
 	EnsurePIEViewportFocus();
 
 	const FPointerEvent WheelEvent(
-		FSlateApplication::Get().GetUserIndexForKeyboard(),
+		FSlateApplication::Get().GetUserIndexForMouse(),
 		FSlateApplicationBase::CursorPointerIndex,
 		ScreenPos,
 		ScreenPos,
@@ -204,6 +288,224 @@ bool DispatchMouseScroll(const FVector2D& ScreenPos, float Delta)
 		FSlateApplication::Get().GetModifierKeys());
 
 	return FSlateApplication::Get().ProcessMouseWheelOrGestureEvent(WheelEvent, nullptr);
+}
+
+/** The PlayWorld editor command bound to an explicit chord, or none when the chord is not an editor PIE shortcut. */
+bool IsPlayWorldShortcutChord(const FInputChord& Chord, FString& OutCommandName)
+{
+	// Query the commands directly rather than the binding-manager context: the manager also applies
+	// command filters, which can hide the very PIE chord that SGlobalPlayWorldActions will execute.
+	const FPlayWorldCommands& Commands = FPlayWorldCommands::Get();
+	const auto ChordMatches = [&Chord](const FInputChord& Active)
+	{
+		return Active.Key == Chord.Key && Active.bShift == Chord.bShift
+			&& Active.bCtrl == Chord.bCtrl && Active.bAlt == Chord.bAlt && Active.bCmd == Chord.bCmd;
+	};
+	const TPair<const TSharedPtr<FUICommandInfo>*, const TCHAR*> Candidates[] = {
+		{ &Commands.StopPlaySession, TEXT("StopPlaySession") },
+		{ &Commands.ResumePlaySession, TEXT("ResumePlaySession") },
+		{ &Commands.PausePlaySession, TEXT("PausePlaySession") },
+		{ &Commands.TogglePlayPauseOfPlaySession, TEXT("TogglePlayPauseOfPlaySession") },
+		{ &Commands.SingleFrameAdvance, TEXT("SingleFrameAdvance") },
+		{ &Commands.PossessEjectPlayer, TEXT("PossessEjectPlayer") },
+		{ &Commands.GetMouseControl, TEXT("GetMouseControl") },
+		{ &Commands.LateJoinSession, TEXT("LateJoinSession") },
+		{ &Commands.AbortExecution, TEXT("AbortExecution") },
+		{ &Commands.ContinueExecution, TEXT("ContinueExecution") },
+		{ &Commands.StepInto, TEXT("StepInto") },
+		{ &Commands.StepOver, TEXT("StepOver") },
+		{ &Commands.StepOut, TEXT("StepOut") },
+	};
+	for (const TPair<const TSharedPtr<FUICommandInfo>*, const TCHAR*>& Candidate : Candidates)
+	{
+		if (Candidate.Key->IsValid()
+			&& (ChordMatches(*(*Candidate.Key)->GetActiveChord(EMultipleKeyBindingIndex::Primary))
+				|| ChordMatches(*(*Candidate.Key)->GetActiveChord(EMultipleKeyBindingIndex::Secondary))))
+		{
+			OutCommandName = Candidate.Value;
+			return true;
+		}
+	}
+	return false;
+}
+
+/** The PlayWorld editor command bound to the live key chord. */
+bool IsPlayWorldShortcut(const FKey& Key, FString& OutCommandName)
+{
+	if (!FSlateApplication::IsInitialized())
+	{
+		return false;
+	}
+	const FModifierKeysState ModifierKeys = FSlateApplication::Get().GetModifierKeys();
+	const EModifierKey::Type Modifiers = EModifierKey::FromBools(
+		ModifierKeys.IsControlDown(), ModifierKeys.IsAltDown(),
+		ModifierKeys.IsShiftDown(), ModifierKeys.IsCommandDown());
+	return IsPlayWorldShortcutChord(FInputChord(Key, Modifiers), OutCommandName);
+}
+
+/** The Slate widget path inside the PIE window only; never consults the OS window under the point. */
+bool TryLocatePIEViewportPath(const FVector2D& ScreenPos, FWidgetPath& OutPath)
+{
+	FCortexPIEViewportTarget Target;
+	if (!FCortexEditorCursorOps::ResolvePIEViewportTarget(Target)
+		|| !Target.ViewportWidget.IsValid() || !Target.PIEWindow.IsValid())
+	{
+		return false;
+	}
+	if (!Target.PIEWindow->IsVisible() || !Target.PIEWindow->AcceptsInput())
+	{
+		return false;
+	}
+	FSlateApplication& Slate = FSlateApplication::Get();
+	// A captor outside PIE would receive the release/wheel ahead of the supplied path; refuse instead of leaking.
+	if (const TSharedPtr<FSlateUser> MouseUser = Slate.GetUser(Slate.GetUserIndexForMouse()))
+	{
+		if (MouseUser->HasCapture(FSlateApplicationBase::CursorPointerIndex))
+		{
+			const FWidgetPath CaptorPath = MouseUser->GetCaptorPath(FSlateApplicationBase::CursorPointerIndex);
+			if (!CaptorPath.IsValid() || !CaptorPath.ContainsWidget(Target.ViewportWidget.Get()))
+			{
+				return false;
+			}
+		}
+	}
+	TArray<FWidgetAndPointer> WidgetsAndCursors = Target.PIEWindow->GetHittestGrid().GetBubblePath(
+		ScreenPos, /*CursorRadius=*/0.0f, /*bIgnoreEnabledStatus=*/false, Slate.GetUserIndexForMouse());
+	OutPath = FWidgetPath(WidgetsAndCursors);
+	return OutPath.IsValid() && OutPath.ContainsWidget(Target.ViewportWidget.Get());
+}
+
+/**
+ * The pointer captor inside the PIE window, used for a release whose screen point left the viewport while the press
+ * was held: the widget that took the press still owns the capture, so the release must reach it.
+ */
+bool TryLocatePIECaptorPath(FWidgetPath& OutPath)
+{
+	FCortexPIEViewportTarget Target;
+	if (!FCortexEditorCursorOps::ResolvePIEViewportTarget(Target) || !Target.ViewportWidget.IsValid())
+	{
+		return false;
+	}
+	FSlateApplication& Slate = FSlateApplication::Get();
+	const TSharedPtr<FSlateUser> MouseUser = Slate.GetUser(Slate.GetUserIndexForMouse());
+	if (!MouseUser.IsValid() || !MouseUser->HasCapture(FSlateApplicationBase::CursorPointerIndex))
+	{
+		return false;
+	}
+	const FWidgetPath CaptorPath = MouseUser->GetCaptorPath(FSlateApplicationBase::CursorPointerIndex);
+	if (!CaptorPath.IsValid() || !CaptorPath.ContainsWidget(Target.ViewportWidget.Get()))
+	{
+		return false;
+	}
+	OutPath = CaptorPath;
+	return true;
+}
+
+/** The direct route promises not to move the real pointer; a widget reply that repositions it is undone. */
+struct FCortexDirectPointerCursorGuard
+{
+	FCortexDirectPointerCursorGuard()
+		: Before(FSlateApplication::Get().GetCursorPos())
+	{
+	}
+
+	~FCortexDirectPointerCursorGuard()
+	{
+		FSlateApplication& Slate = FSlateApplication::Get();
+		if (FVector2D::Distance(Slate.GetCursorPos(), Before) > 2.0)
+		{
+			Slate.SetCursorPos(Before);
+		}
+	}
+
+	FVector2D Before;
+};
+
+bool DispatchDirectMouseButton(const FVector2D& ScreenPos, const FKey& Button, const EInputEvent EventType, bool& bOutHandled)
+{
+	bOutHandled = false;
+	FCortexDirectPointerCursorGuard CursorGuard;
+	FWidgetPath Path;
+	if (!TryLocatePIEViewportPath(ScreenPos, Path))
+	{
+		// A held press keeps the capture even if its point left the viewport (window moved, layout changed).
+		if (EventType != IE_Released || !TryLocatePIECaptorPath(Path))
+		{
+			return false;
+		}
+	}
+	FSlateApplication& Slate = FSlateApplication::Get();
+	TSet<FKey> PressedButtons;
+	if (EventType == IE_Pressed)
+	{
+		PressedButtons.Add(Button);
+	}
+	const FPointerEvent PointerEvent(
+		Slate.GetUserIndexForMouse(),
+		FSlateApplicationBase::CursorPointerIndex,
+		ScreenPos,
+		ScreenPos,
+		PressedButtons,
+		Button,
+		0.0f,
+		Slate.GetModifierKeys());
+	if (EventType == IE_Pressed)
+	{
+		bOutHandled = Slate.RoutePointerDownEvent(Path, PointerEvent).IsEventHandled();
+		return true;
+	}
+	if (EventType == IE_Released)
+	{
+		bOutHandled = Slate.RoutePointerUpEvent(Path, PointerEvent).IsEventHandled();
+		return true;
+	}
+	return true;
+}
+
+bool DispatchDirectMouseMove(const FVector2D& ScreenPos, bool& bOutHandled)
+{
+	bOutHandled = false;
+	FCortexDirectPointerCursorGuard CursorGuard;
+	FWidgetPath Path;
+	if (!TryLocatePIEViewportPath(ScreenPos, Path))
+	{
+		return false;
+	}
+	FSlateApplication& Slate = FSlateApplication::Get();
+	const FPointerEvent PointerEvent(
+		Slate.GetUserIndexForMouse(),
+		FSlateApplicationBase::CursorPointerIndex,
+		ScreenPos,
+		Slate.GetCursorPos(),
+		TSet<FKey>(),
+		EKeys::Invalid,
+		0.0f,
+		Slate.GetModifierKeys());
+	bOutHandled = Slate.RoutePointerMoveEvent(Path, PointerEvent, /*bIsSynthetic=*/true);
+	return true;
+}
+
+bool DispatchDirectMouseScroll(const FVector2D& ScreenPos, const float Delta, bool& bOutHandled)
+{
+	bOutHandled = false;
+	FCortexDirectPointerCursorGuard CursorGuard;
+	FWidgetPath Path;
+	if (!TryLocatePIEViewportPath(ScreenPos, Path))
+	{
+		return false;
+	}
+	FSlateApplication& Slate = FSlateApplication::Get();
+	const FPointerEvent WheelEvent(
+		Slate.GetUserIndexForMouse(),
+		FSlateApplicationBase::CursorPointerIndex,
+		ScreenPos,
+		ScreenPos,
+		TSet<FKey>(),
+		EKeys::Invalid,
+		Delta,
+		Slate.GetModifierKeys());
+	bOutHandled = Slate.RouteMouseWheelOrGestureEvent(Path, WheelEvent, nullptr).IsEventHandled();
+	return true;
 }
 
 /**
@@ -250,21 +552,78 @@ FCortexCommandResult ResolveEnhancedInputTarget(
 			TEXT("Enhanced Input subsystem not available"));
 	}
 
-	UInputAction* FoundAction = FindObject<UInputAction>(nullptr, *ActionName);
+	FString ResolveError;
+	UInputAction* FoundAction = FCortexEditorInputOps::ResolveInputActionObject(ActionName, ResolveError);
 	if (!FoundAction)
 	{
-		FoundAction = FindFirstObject<UInputAction>(*ActionName);
-	}
-
-	if (!FoundAction)
-	{
-		return FCortexCommandRouter::Error(
-			CortexErrorCodes::InputActionNotFound,
-			FString::Printf(TEXT("Input action not found: %s"), *ActionName));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InputActionNotFound, ResolveError);
 	}
 
 	OutSubsystem = Subsystem;
 	OutAction = FoundAction;
+	return FCortexCommandRouter::Success(nullptr);
+}
+
+/** The one mapped key a mapped_keys action step presses; enforces the PlayWorld guard before dispatch. */
+FCortexCommandResult ResolveMappedKeyForAction(
+	const FString& ActionName,
+	const bool bAllowEditorShortcut,
+	FKey& OutKey,
+	TArray<FKey>& OutMappedKeys)
+{
+	UEnhancedInputLocalPlayerSubsystem* Subsystem = nullptr;
+	UInputAction* Action = nullptr;
+	const FCortexCommandResult TargetResult = ResolveEnhancedInputTarget(ActionName, Subsystem, Action);
+	if (!TargetResult.bSuccess)
+	{
+		return TargetResult;
+	}
+
+	OutMappedKeys.Reset();
+	for (const FKey& MappedKey : Subsystem->QueryKeysMappedToAction(Action))
+	{
+		if (MappedKey.IsValid())
+		{
+			OutMappedKeys.AddUnique(MappedKey);
+		}
+	}
+	if (OutMappedKeys.Num() == 0)
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidOperation,
+			FString::Printf(
+				TEXT("No keys are currently mapped to action %s; delivery=mapped_keys needs an active key mapping (use inject_key otherwise)"),
+				*ActionName));
+	}
+	OutMappedKeys.Sort([](const FKey& Left, const FKey& Right)
+	{
+		return Left.ToString() < Right.ToString();
+	});
+
+	// One key is enough to drive the binding; pressing every mapped key would trigger CommonUI
+	// once per key and can flip the input type through a gamepad key. Prefer a keyboard key.
+	OutKey = OutMappedKeys[0];
+	for (const FKey& Candidate : OutMappedKeys)
+	{
+		if (!Candidate.IsGamepadKey() && !Candidate.IsMouseButton())
+		{
+			OutKey = Candidate;
+			break;
+		}
+	}
+
+	if (!bAllowEditorShortcut)
+	{
+		FString EditorShortcut;
+		if (IsPlayWorldShortcut(OutKey, EditorShortcut))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidOperation,
+				FString::Printf(
+					TEXT("Action %s is mapped to key %s, which is bound to the editor's PlayWorld.%s shortcut and would alter the PIE session; pass allow_editor_shortcut=true to dispatch it anyway"),
+					*ActionName, *OutKey.ToString(), *EditorShortcut));
+		}
+	}
 	return FCortexCommandRouter::Success(nullptr);
 }
 
@@ -441,6 +800,63 @@ FCortexCommandResult DispatchEnhancedInputAction(const FString& ActionName, cons
 }
 }
 
+UInputAction* FCortexEditorInputOps::ResolveInputActionObject(const FString& ActionName, FString& OutError)
+{
+	OutError.Reset();
+
+	// 1. Already loaded: full object path, or short name of a loaded action.
+	UInputAction* Found = FindObject<UInputAction>(nullptr, *ActionName);
+	if (!Found)
+	{
+		Found = FindFirstObject<UInputAction>(*ActionName);
+	}
+	if (Found)
+	{
+		return Found;
+	}
+
+	// 2 and 3. A long package path or full object path of an asset that may not be loaded yet.
+	if (ActionName.StartsWith(TEXT("/")))
+	{
+		FString PackageName;
+		FString ObjectPath;
+		if (ActionName.Contains(TEXT(".")))
+		{
+			PackageName = FPackageName::ObjectPathToPackageName(ActionName);
+			ObjectPath = ActionName;
+		}
+		else
+		{
+			PackageName = ActionName;
+			ObjectPath = FString::Printf(TEXT("%s.%s"), *ActionName, *FPackageName::GetShortName(ActionName));
+		}
+
+		Found = FindObject<UInputAction>(nullptr, *ObjectPath);
+		if (!Found
+			&& FPackageName::IsValidLongPackageName(PackageName)
+			&& FPackageName::DoesPackageExist(PackageName))
+		{
+			Found = LoadObject<UInputAction>(nullptr, *ObjectPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+		}
+		if (Found)
+		{
+			return Found;
+		}
+	}
+
+	OutError = FString::Printf(
+		TEXT("Input action not found: %s. Accepted forms: object path (/Game/Input/IA_Jump.IA_Jump), package path (/Game/Input/IA_Jump), or the name of a loaded action"),
+		*ActionName);
+	return nullptr;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+bool FCortexEditorInputOps::IsEditorPlayWorldChordForTest(const FInputChord& Chord, FString& OutCommandName)
+{
+	return IsPlayWorldShortcutChord(Chord, OutCommandName);
+}
+#endif
+
 FCortexCommandResult FCortexEditorInputOps::InjectKey(
 	TSharedPtr<FCortexEditorPIEState> PIEState,
 	const TSharedPtr<FJsonObject>& Params)
@@ -483,6 +899,20 @@ FCortexCommandResult FCortexEditorInputOps::InjectKey(
 		return Context;
 	}
 
+	// Slate routes injected keys through the editor's global PlayWorld command widget, so Escape,
+	// F8, F10 and similar chords execute editor PIE commands instead of reaching the game only.
+	bool bAllowEditorShortcut = false;
+	Params->TryGetBoolField(TEXT("allow_editor_shortcut"), bAllowEditorShortcut);
+	FString EditorShortcut;
+	if (!bAllowEditorShortcut && Action != TEXT("release") && IsPlayWorldShortcut(Key, EditorShortcut))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidOperation,
+			FString::Printf(
+				TEXT("Key %s is bound to the editor's PlayWorld.%s shortcut and would alter the PIE session; pass allow_editor_shortcut=true to dispatch it anyway"),
+				*KeyString, *EditorShortcut));
+	}
+
 	double DurationMs = 100.0;
 	Params->TryGetNumberField(TEXT("duration_ms"), DurationMs);
 
@@ -492,13 +922,13 @@ FCortexCommandResult FCortexEditorInputOps::InjectKey(
 
 	if (Action == TEXT("press"))
 	{
-		Data->SetBoolField(TEXT("dispatched"), DispatchKeyEvent(Key, IE_Pressed));
+		Data->SetBoolField(TEXT("press_handled"), DispatchKeyEvent(Key, IE_Pressed));
 		return FCortexCommandRouter::Success(Data);
 	}
 
 	if (Action == TEXT("release"))
 	{
-		Data->SetBoolField(TEXT("dispatched"), DispatchKeyEvent(Key, IE_Released));
+		Data->SetBoolField(TEXT("release_handled"), DispatchKeyEvent(Key, IE_Released));
 		return FCortexCommandRouter::Success(Data);
 	}
 
@@ -526,14 +956,16 @@ FCortexCommandResult FCortexEditorInputOps::InjectKey(
 		DelaySeconds);
 	PIEState->RegisterInputTickerHandle(Handle);
 
-	Data->SetBoolField(TEXT("dispatched"), bPressDispatched);
+	Data->SetBoolField(TEXT("press_handled"), bPressDispatched);
 	Data->SetNumberField(TEXT("duration_ms"), DurationMs);
 	return FCortexCommandRouter::Success(Data);
 }
 
 FCortexCommandResult FCortexEditorInputOps::InjectMouse(
-	const FCortexEditorPIEState& PIEState,
-	const TSharedPtr<FJsonObject>& Params)
+	TSharedPtr<FCortexEditorPIEState> PIEState,
+	const TSharedPtr<FJsonObject>& Params,
+	FDeferredResponseCallback DeferredCallback,
+	bool bSequenceStep)
 {
 	FString Action;
 	if (!Params.IsValid() || !Params->TryGetStringField(TEXT("action"), Action) || Action.IsEmpty())
@@ -548,6 +980,48 @@ FCortexCommandResult FCortexEditorInputOps::InjectMouse(
 		return FCortexCommandRouter::Error(
 			CortexErrorCodes::InvalidField,
 			FString::Printf(TEXT("Invalid action: %s (expected click, move, or scroll)"), *Action));
+	}
+
+	FString TargetMode = TEXT("auto");
+	if (Params->HasField(TEXT("target"))
+		&& (!Params->TryGetStringField(TEXT("target"), TargetMode)
+			|| (TargetMode != TEXT("auto") && TargetMode != TEXT("pie_window"))))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("Invalid target: expected auto or pie_window"));
+	}
+
+	// screen: Slate screen coordinates (the historical contract). viewport: the pixels capture_screenshot returns.
+	FString Space = TEXT("screen");
+	if (Params->HasField(TEXT("space"))
+		&& (!Params->TryGetStringField(TEXT("space"), Space)
+			|| (Space != TEXT("screen") && Space != TEXT("viewport"))))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("Invalid space: expected screen or viewport"));
+	}
+
+	// A click presses now and releases on a later tick, so the pressed widget has captured the mouse by then.
+	double HoldMs = 50.0;
+	if (Params->HasField(TEXT("hold_ms")))
+	{
+		if (Action != TEXT("click"))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				TEXT("hold_ms is only accepted for action=click"));
+		}
+		const TSharedPtr<FJsonValue> HoldValue = Params->TryGetField(TEXT("hold_ms"));
+		if (!HoldValue.IsValid() || HoldValue->Type != EJson::Number
+			|| !Params->TryGetNumberField(TEXT("hold_ms"), HoldMs)
+			|| !FMath::IsFinite(HoldMs) || HoldMs < 0.0 || HoldMs > 2000.0)
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				TEXT("hold_ms must be a number of milliseconds from 0 to 2000"));
+		}
 	}
 
 	FString ButtonString = TEXT("left");
@@ -579,6 +1053,7 @@ FCortexCommandResult FCortexEditorInputOps::InjectMouse(
 	}
 
 	FVector2D ScreenPos = GetDefaultMousePosition();
+	FVector2D ViewportPixel = FVector2D::ZeroVector;
 	double X = 0.0;
 	double Y = 0.0;
 	if (Params->TryGetNumberField(TEXT("x"), X))
@@ -590,40 +1065,152 @@ FCortexCommandResult FCortexEditorInputOps::InjectMouse(
 		ScreenPos.Y = static_cast<float>(Y);
 	}
 
-	const FCortexCommandResult Context = ValidateInputContext(PIEState);
+	const FCortexCommandResult Context = ValidateInputContext(*PIEState);
 	if (!Context.bSuccess)
 	{
 		return Context;
 	}
 
+	if (Space == TEXT("viewport"))
+	{
+		// The screenshot's pixels are viewport pixels; inject_mouse dispatches in Slate screen space.
+		FVector2D Converted;
+		FIntPoint ViewportSize(0, 0);
+		if (!FCortexEditorCursorOps::TryViewportPixelToScreenPosition(ScreenPos, Converted, &ViewportSize))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				FString::Printf(
+					TEXT("space=viewport needs x/y inside the laid-out PIE viewport (0 <= x < %d, 0 <= y < %d); pass space=screen for Slate screen coordinates"),
+					ViewportSize.X,
+					ViewportSize.Y));
+		}
+		ViewportPixel = ScreenPos;
+		ScreenPos = Converted;
+	}
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("action"), Action);
+	Data->SetStringField(TEXT("target"), TargetMode);
+	Data->SetStringField(TEXT("space"), Space);
 	Data->SetNumberField(TEXT("x"), ScreenPos.X);
 	Data->SetNumberField(TEXT("y"), ScreenPos.Y);
+	if (Space == TEXT("viewport"))
+	{
+		Data->SetNumberField(TEXT("viewport_x"), ViewportPixel.X);
+		Data->SetNumberField(TEXT("viewport_y"), ViewportPixel.Y);
+	}
 
 	if (Action == TEXT("click"))
 	{
+		if (!DeferredCallback && !bSequenceStep)
+		{
+			// Only a sequence step may answer before the release; a public caller (including core.batch_query,
+			// which runs subcommands without a deferred callback) must get the split result or a refusal.
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidOperation,
+				TEXT("inject_mouse click answers after its release and cannot run inside core.batch_query; call it directly, or use an inject_input_sequence click step"));
+		}
 		const FKey Button = ResolveMouseButton(ButtonString);
-		const bool bDown = DispatchMouseButtonEvent(Button, ScreenPos, IE_Pressed);
-		const bool bUp = DispatchMouseButtonEvent(Button, ScreenPos, IE_Released);
+		const bool bDirectRoute = TargetMode == TEXT("pie_window");
+		bool bPressHandled = false;
+		if (bDirectRoute)
+		{
+			// The direct route supplies its own widget path, so the press does not need a prior hover move —
+			// and skipping it keeps the promise that a routed click never moves the OS cursor.
+			if (!DispatchDirectMouseButton(ScreenPos, Button, IE_Pressed, bPressHandled))
+			{
+				return FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidOperation,
+					TEXT("The point is not inside the PIE viewport's Slate hierarchy"));
+			}
+		}
+		else
+		{
+			// A real click moves to the point first. The move is Slate-only: click never moves the OS cursor (#305).
+			DispatchMouseMove(ScreenPos);
+			bPressHandled = DispatchMouseButtonEvent(Button, ScreenPos, IE_Pressed);
+		}
+
 		Data->SetStringField(TEXT("button"), ButtonString);
-		Data->SetBoolField(TEXT("dispatched"), bDown && bUp);
+		Data->SetNumberField(TEXT("hold_ms"), HoldMs);
+		FCortexEditorCursorOps::WritePIEHoverDiagnostics(
+			Data, FCortexEditorCursorOps::EvaluatePIEHoverAtScreenPosition(ScreenPos));
+
+		// FTSTicker executes tickers that become due inside the tick that added them, so a zero hold would put the
+		// release in the press's own tick. 1 ms keeps the release in the next tick, which the sequence depends on.
+		const float DelaySeconds = static_cast<float>(FMath::Max(HoldMs, 1.0) / 1000.0);
+		if (!DeferredCallback)
+		{
+			// A sequence step answers at once; its release still lands on a later tick.
+			Data->SetBoolField(TEXT("press_handled"), bPressHandled);
+			ScheduleMouseRelease(PIEState, ScreenPos, Button, bDirectRoute, bPressHandled, Data, 0, false, DelaySeconds);
+			return FCortexCommandRouter::Success(Data);
+		}
+
+		// The reply waits for the release, so both halves report how Slate handled them.
+		const uint32 CallbackId = PIEState->RegisterPendingInputCallback(MoveTemp(DeferredCallback));
+		ScheduleMouseRelease(PIEState, ScreenPos, Button, bDirectRoute, bPressHandled, Data, CallbackId, true, DelaySeconds);
+		FCortexCommandResult Deferred;
+		Deferred.bIsDeferred = true;
+		return Deferred;
+	}
+
+	if (TargetMode == TEXT("pie_window"))
+	{
+		if (Action == TEXT("move"))
+		{
+			Data->SetBoolField(TEXT("cursor_moved"), false);
+			bool bHandled = false;
+			if (!DispatchDirectMouseMove(ScreenPos, bHandled))
+			{
+				return FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidOperation,
+					TEXT("The point is not inside the PIE viewport's Slate hierarchy"));
+			}
+			Data->SetBoolField(TEXT("handled"), bHandled);
+			return FCortexCommandRouter::Success(Data);
+		}
+		Data->SetNumberField(TEXT("delta"), ScrollDelta);
+		bool bHandled = false;
+		if (!DispatchDirectMouseScroll(ScreenPos, ScrollDelta, bHandled))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidOperation,
+				TEXT("The point is not inside the PIE viewport's Slate hierarchy"));
+		}
+		Data->SetBoolField(TEXT("handled"), bHandled);
 		return FCortexCommandRouter::Success(Data);
 	}
 
 	if (Action == TEXT("move"))
 	{
-		Data->SetBoolField(TEXT("dispatched"), DispatchMouseMove(ScreenPos));
+		// #305: place the real cursor so the platform re-sample keeps the injected hover. Outside the PIE
+		// viewport (or without a cursor/viewport, or under hidden-cursor capture) the Slate-only move is kept.
+		FVector2D PlacedPosition = ScreenPos;
+		const bool bCursorMoved = FCortexEditorCursorOps::TryPlaceCursorAtScreenPosition(ScreenPos, PlacedPosition);
+		if (bCursorMoved)
+		{
+			ScreenPos = PlacedPosition;
+			Data->SetNumberField(TEXT("x"), ScreenPos.X);
+			Data->SetNumberField(TEXT("y"), ScreenPos.Y);
+		}
+		Data->SetBoolField(TEXT("cursor_moved"), bCursorMoved);
+		Data->SetBoolField(TEXT("handled"), DispatchMouseMove(ScreenPos));
+		FCortexEditorCursorOps::WritePIEHoverDiagnostics(
+			Data, FCortexEditorCursorOps::EvaluatePIEHoverAtScreenPosition(ScreenPos));
 		return FCortexCommandRouter::Success(Data);
 	}
 
 	Data->SetNumberField(TEXT("delta"), ScrollDelta);
-	Data->SetBoolField(TEXT("dispatched"), DispatchMouseScroll(ScreenPos, ScrollDelta));
+	Data->SetBoolField(TEXT("handled"), DispatchMouseScroll(ScreenPos, ScrollDelta));
+	FCortexEditorCursorOps::WritePIEHoverDiagnostics(
+		Data, FCortexEditorCursorOps::EvaluatePIEHoverAtScreenPosition(ScreenPos));
 	return FCortexCommandRouter::Success(Data);
 }
 
 FCortexCommandResult FCortexEditorInputOps::InjectInputAction(
-	const FCortexEditorPIEState& PIEState,
+	TSharedPtr<FCortexEditorPIEState> PIEState,
 	const TSharedPtr<FJsonObject>& Params)
 {
 	FString ActionName;
@@ -634,10 +1221,79 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputAction(
 			TEXT("Missing required param: action_name"));
 	}
 
-	const FCortexCommandResult Context = ValidateInputContext(PIEState);
+	FString Delivery = TEXT("inject");
+	if (Params->HasField(TEXT("delivery"))
+		&& (!TryGetStrictStringField(Params, TEXT("delivery"), Delivery)
+			|| (Delivery != TEXT("inject") && Delivery != TEXT("mapped_keys"))))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("delivery must be inject or mapped_keys"));
+	}
+
+	if (!PIEState.IsValid())
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::PIENotActive,
+			TEXT("PIE is not running. Call start_pie first."));
+	}
+	const FCortexCommandResult Context = ValidateInputContext(*PIEState);
 	if (!Context.bSuccess)
 	{
 		return Context;
+	}
+
+	if (Delivery == TEXT("mapped_keys"))
+	{
+		bool bAllowEditorShortcut = false;
+		Params->TryGetBoolField(TEXT("allow_editor_shortcut"), bAllowEditorShortcut);
+		FKey SelectedKey;
+		TArray<FKey> MappedKeys;
+		const FCortexCommandResult ResolveResult = ResolveMappedKeyForAction(
+			ActionName, bAllowEditorShortcut, SelectedKey, MappedKeys);
+		if (!ResolveResult.bSuccess)
+		{
+			return ResolveResult;
+		}
+
+		double DurationMs = 100.0;
+		Params->TryGetNumberField(TEXT("duration_ms"), DurationMs);
+
+		const bool bDispatched = DispatchKeyEvent(SelectedKey, IE_Pressed);
+
+		const float DelaySeconds = static_cast<float>(FMath::Max(0.0, DurationMs) / 1000.0);
+		TWeakPtr<FCortexEditorPIEState> WeakPIE = PIEState;
+		const TSharedRef<FThreadSafeBool> CancelToken = PIEState->GetInputCancelToken();
+		const FTSTicker::FDelegateHandle Handle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateLambda([SelectedKey, WeakPIE, CancelToken](float) -> bool
+			{
+				if (*CancelToken)
+				{
+					return false;
+				}
+				const TSharedPtr<FCortexEditorPIEState> PIE = WeakPIE.Pin();
+				if (PIE.IsValid() && PIE->IsActive() && FSlateApplication::IsInitialized())
+				{
+					DispatchKeyEvent(SelectedKey, IE_Released);
+				}
+				return false;
+			}),
+			DelaySeconds);
+		PIEState->RegisterInputTickerHandle(Handle);
+
+		TArray<TSharedPtr<FJsonValue>> KeyValues;
+		for (const FKey& Key : MappedKeys)
+		{
+			KeyValues.Add(MakeShared<FJsonValueString>(Key.ToString()));
+		}
+		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+		Data->SetStringField(TEXT("action_name"), ActionName);
+		Data->SetStringField(TEXT("delivery"), Delivery);
+		Data->SetStringField(TEXT("key"), SelectedKey.ToString());
+		Data->SetArrayField(TEXT("mapped_keys"), KeyValues);
+		Data->SetBoolField(TEXT("press_handled"), bDispatched);
+		Data->SetNumberField(TEXT("duration_ms"), DurationMs);
+		return FCortexCommandRouter::Success(Data);
 	}
 
 	return DispatchEnhancedInputAction(ActionName, Params);
@@ -645,8 +1301,7 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputAction(
 
 FCortexCommandResult FCortexEditorInputOps::InjectInputContinuous(
 	TSharedPtr<FCortexEditorPIEState> PIEState,
-	const TSharedPtr<FJsonObject>& Params,
-	FDeferredResponseCallback DeferredCallback)
+	const TSharedPtr<FJsonObject>& Params)
 {
 	// --- Field validation. Runs before any context lookup or input side effect so a malformed
 	//     request can never tear down or replace an existing run. -------------------------------
@@ -683,10 +1338,10 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputContinuous(
 	}
 
 	const bool bHasDuration = Params->HasField(TEXT("duration_ms"));
+	double DurationMs = 0.0;
 	float DurationSeconds = 0.0f;
 	if (bHasDuration)
 	{
-		double DurationMs = 0.0;
 		if (!TryGetStrictNumberField(Params, TEXT("duration_ms"), DurationMs) || !FMath::IsFinite(DurationMs) || DurationMs <= 0.0)
 		{
 			return FCortexCommandRouter::Error(
@@ -717,14 +1372,6 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputContinuous(
 			return FCortexCommandRouter::Error(
 				CortexErrorCodes::InvalidField,
 				TEXT("duration_ms is only supported with mode=start"));
-		}
-		// Timed injection needs a caller to notify when the run ends; reject before mutating the
-		// existing run rather than silently running indefinitely.
-		if (!DeferredCallback)
-		{
-			return FCortexCommandRouter::Error(
-				CortexErrorCodes::InvalidOperation,
-				TEXT("duration_ms requires a deferred response callback"));
 		}
 	}
 
@@ -765,71 +1412,22 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputContinuous(
 
 	if (Mode == TEXT("start"))
 	{
-		// Invalidate the owned predecessor before installing its successor: this stops the old
-		// native injection, removes its stop timer and completes the replaced caller once. That
-		// caller runs synchronously and may disconnect or end PIE, so snapshot the resolved target
-		// and revalidate before mutating when it ran.
-		const TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> WeakSubsystem(Subsystem);
-		const TWeakObjectPtr<const UInputAction> WeakAction(Action);
-
-		bool bCancelledDuringCallback = false;
-		const bool bReplacedCallbackRan =
-			PIEState->InvalidateContinuousInputRun(Action, bCancelledDuringCallback);
-
-		if (bReplacedCallbackRan)
-		{
-			if (bCancelledDuringCallback)
-			{
-				return FCortexCommandRouter::Error(
-					CortexErrorCodes::InvalidOperation,
-					TEXT("Continuous input session was cancelled while replacing the previous injection"));
-			}
-
-			const FCortexCommandResult RevalidateContext = ValidateInputContext(*PIEState);
-			if (!RevalidateContext.bSuccess)
-			{
-				return RevalidateContext;
-			}
-
-			UEnhancedInputLocalPlayerSubsystem* RevalidatedSubsystem = nullptr;
-			UInputAction* RevalidatedAction = nullptr;
-			const FCortexCommandResult RevalidateTarget =
-				ResolveEnhancedInputTarget(ActionName, RevalidatedSubsystem, RevalidatedAction);
-			if (!RevalidateTarget.bSuccess)
-			{
-				return RevalidateTarget;
-			}
-			if (RevalidatedSubsystem != WeakSubsystem.Get() || RevalidatedAction != WeakAction.Get())
-			{
-				return FCortexCommandRouter::Error(
-					CortexErrorCodes::InvalidOperation,
-					TEXT("Continuous input target changed while replacing the previous injection"));
-			}
-
-			Subsystem = RevalidatedSubsystem;
-			Action = RevalidatedAction;
-		}
+		// Replacing an owned predecessor stops its native injection and its stop timer before the
+		// successor is tracked, so the old deadline can never end the new run.
+		PIEState->InvalidateContinuousInputRun(Action);
 
 		Subsystem->StartContinuousInputInjectionForAction(Action, Value, NoModifiers, NoTriggers);
+		PIEState->TrackContinuousInputRun(Subsystem, Action, bHasDuration, DurationSeconds);
 
-		if (bHasDuration)
-		{
-			const uint32 CallbackId = PIEState->RegisterPendingInputCallback(MoveTemp(DeferredCallback));
-			PIEState->TrackContinuousInputRun(
-				Subsystem, Action, /*bTimed=*/true, DurationSeconds, /*bHasCallback=*/true, CallbackId);
-
-			FCortexCommandResult Deferred;
-			Deferred.bIsDeferred = true;
-			return Deferred;
-		}
-
-		PIEState->TrackContinuousInputRun(
-			Subsystem, Action, /*bTimed=*/false, 0.0f, /*bHasCallback=*/false, 0);
-
+		// A timed start is answered immediately; the PIE state's stop timer ends the run later.
 		TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 		Data->SetStringField(TEXT("action_name"), ActionName);
 		Data->SetStringField(TEXT("mode"), Mode);
 		Data->SetBoolField(TEXT("injecting"), true);
+		if (bHasDuration)
+		{
+			Data->SetNumberField(TEXT("duration_ms"), DurationMs);
+		}
 		return FCortexCommandRouter::Success(Data);
 	}
 
@@ -966,6 +1564,19 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputSequence(
 						FString::Printf(TEXT("steps[%d].duration_ms must be numeric"), StepIndex));
 				}
 			}
+
+			// Refuse a PlayWorld shortcut before any step runs, so an earlier press cannot leave a key held.
+			bool bAllowEditorShortcut = false;
+			StepObj->TryGetBoolField(TEXT("allow_editor_shortcut"), bAllowEditorShortcut);
+			FString EditorShortcut;
+			if (!bAllowEditorShortcut && Action != TEXT("release") && IsPlayWorldShortcut(Key, EditorShortcut))
+			{
+				return FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidOperation,
+					FString::Printf(
+						TEXT("steps[%d].key %s is bound to the editor's PlayWorld.%s shortcut and would alter the PIE session; pass steps[%d].allow_editor_shortcut=true to dispatch it anyway"),
+						StepIndex, *KeyName, *EditorShortcut, StepIndex));
+			}
 		}
 		else if (Kind == TEXT("mouse"))
 		{
@@ -1056,6 +1667,47 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputSequence(
 		return Context;
 	}
 
+	// mapped_keys action steps resolve their selected key before any step runs, so an earlier
+	// press cannot be left held by a shortcut refusal at runtime.
+	for (int32 StepIndex = 0; StepIndex < ValidatedSteps.Num(); ++StepIndex)
+	{
+		const FCortexValidatedSequenceStep& Step = ValidatedSteps[StepIndex];
+		if (Step.Kind != TEXT("action"))
+		{
+			continue;
+		}
+		FString Delivery = TEXT("inject");
+		if (Step.Step->HasField(TEXT("delivery"))
+			&& (!TryGetStrictStringField(Step.Step, TEXT("delivery"), Delivery)
+				|| (Delivery != TEXT("inject") && Delivery != TEXT("mapped_keys"))))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				FString::Printf(TEXT("steps[%d].delivery must be inject or mapped_keys"), StepIndex));
+		}
+		if (Delivery != TEXT("mapped_keys"))
+		{
+			continue;
+		}
+		FString ActionName;
+		if (!TryGetStrictStringField(Step.Step, TEXT("action_name"), ActionName))
+		{
+			continue;
+		}
+		bool bAllowEditorShortcut = false;
+		Step.Step->TryGetBoolField(TEXT("allow_editor_shortcut"), bAllowEditorShortcut);
+		FKey SelectedKey;
+		TArray<FKey> MappedKeys;
+		const FCortexCommandResult KeyResult = ResolveMappedKeyForAction(
+			ActionName, bAllowEditorShortcut, SelectedKey, MappedKeys);
+		if (!KeyResult.bSuccess)
+		{
+			return FCortexCommandRouter::Error(
+				KeyResult.ErrorCode,
+				FString::Printf(TEXT("steps[%d]: %s"), StepIndex, *KeyResult.ErrorMessage));
+		}
+	}
+
 	const int32 TotalSteps = ValidatedSteps.Num();
 	const TSharedRef<int32, ESPMode::ThreadSafe> CompletedSteps = MakeShared<int32, ESPMode::ThreadSafe>(0);
 	const TSharedRef<bool, ESPMode::ThreadSafe> bCompleted = MakeShared<bool, ESPMode::ThreadSafe>(false);
@@ -1095,12 +1747,14 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputSequence(
 				StepObj,
 				StepKind,
 				CompletedSteps,
+				bCompleted,
+				CallbackId,
 				CompleteIfDone,
 				CancelToken
 			](float DeltaTime) -> bool
 			{
 				(void)DeltaTime;
-				if (*CancelToken)
+				if (*CancelToken || *bCompleted)
 				{
 					return false;
 				}
@@ -1113,17 +1767,26 @@ FCortexCommandResult FCortexEditorInputOps::InjectInputSequence(
 
 				if (FSlateApplication::IsInitialized() && ActivePIEState->IsActive())
 				{
+					FCortexCommandResult StepResult;
 					if (StepKind == TEXT("key"))
 					{
-						FCortexEditorInputOps::InjectKey(ActivePIEState, StepObj);
+						StepResult = FCortexEditorInputOps::InjectKey(ActivePIEState, StepObj);
 					}
 					else if (StepKind == TEXT("mouse"))
 					{
-						FCortexEditorInputOps::InjectMouse(*ActivePIEState, StepObj);
+						StepResult = FCortexEditorInputOps::InjectMouse(ActivePIEState, StepObj, nullptr, /*bSequenceStep=*/true);
 					}
 					else
 					{
-						FCortexEditorInputOps::InjectInputAction(*ActivePIEState, StepObj);
+						StepResult = FCortexEditorInputOps::InjectInputAction(ActivePIEState, StepObj);
+					}
+
+					// A refused step is the sequence's outcome; later steps never run behind it.
+					if (!StepResult.bSuccess)
+					{
+						*bCompleted = true;
+						ActivePIEState->CompletePendingInputCallback(CallbackId, StepResult);
+						return false;
 					}
 				}
 

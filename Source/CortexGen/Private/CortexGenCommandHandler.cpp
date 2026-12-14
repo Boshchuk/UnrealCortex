@@ -65,11 +65,13 @@ TArray<FCortexCommandInfo> FCortexGenCommandHandler::GetSupportedCommands() cons
         .Optional(TEXT("source_image_path"), TEXT("string"), TEXT("Local file path to reference image for image-to-mesh"))
         .Optional(TEXT("provider"), TEXT("string"), TEXT("Provider ID to use (default: settings default)"))
         .Optional(TEXT("destination"), TEXT("string"), TEXT("UE content path for import destination"))
+        .Optional(TEXT("quality"), TEXT("string"), TEXT("Provider quality override forwarded to the provider request"))
     );
 
     Commands.Add(FCortexCommandInfo{TEXT("start_image"), TEXT("Generate a reference image from a text prompt")}
         .Required(TEXT("prompt"), TEXT("string"), TEXT("Text description of the image to generate"))
         .Optional(TEXT("provider"), TEXT("string"), TEXT("Provider ID to use (default: settings default)"))
+        .Optional(TEXT("destination"), TEXT("string"), TEXT("UE content path for import destination"))
     );
 
     Commands.Add(FCortexCommandInfo{TEXT("start_texturing"), TEXT("Apply AI texturing to an existing mesh")}
@@ -77,6 +79,7 @@ TArray<FCortexCommandInfo> FCortexGenCommandHandler::GetSupportedCommands() cons
         .Optional(TEXT("prompt"), TEXT("string"), TEXT("Text description for the texturing style"))
         .Optional(TEXT("provider"), TEXT("string"), TEXT("Provider ID to use (default: settings default)"))
         .Optional(TEXT("destination"), TEXT("string"), TEXT("UE content path for import destination"))
+        .Optional(TEXT("quality"), TEXT("string"), TEXT("Provider quality override forwarded to the provider request"))
     );
 
     Commands.Add(FCortexCommandInfo{TEXT("job_status"), TEXT("Get the current status of a generation job")}
@@ -131,7 +134,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleStartMesh(const TSharedPtr<
     if (!bHasPrompt && !bHasImage)
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("start_mesh requires either 'prompt' or 'source_image_path' (or both)"));
     }
 
@@ -158,7 +161,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleStartImage(const TSharedPtr
     if (!Params.IsValid() || !Params->TryGetStringField(TEXT("prompt"), Prompt) || Prompt.IsEmpty())
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("start_image requires 'prompt'"));
     }
 
@@ -171,7 +174,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleStartTexturing(const TShare
     if (!Params.IsValid() || !Params->TryGetStringField(TEXT("source_model_path"), SourceModelPath) || SourceModelPath.IsEmpty())
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("start_texturing requires 'source_model_path'"));
     }
 
@@ -265,7 +268,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleJobStatus(const TSharedPtr<
     if (!Params.IsValid() || !Params->TryGetStringField(TEXT("job_id"), JobId) || JobId.IsEmpty())
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("job_status requires 'job_id'"));
     }
 
@@ -353,7 +356,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleCancelJob(const TSharedPtr<
     if (!Params.IsValid() || !Params->TryGetStringField(TEXT("job_id"), JobId) || JobId.IsEmpty())
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("cancel_job requires 'job_id'"));
     }
 
@@ -381,7 +384,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleRetryImport(const TSharedPt
     if (!Params.IsValid() || !Params->TryGetStringField(TEXT("job_id"), JobId) || JobId.IsEmpty())
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("retry_import requires 'job_id'"));
     }
 
@@ -451,7 +454,7 @@ FCortexCommandResult FCortexGenCommandHandler::HandleDeleteJob(const TSharedPtr<
     if (!Params.IsValid() || !Params->TryGetStringField(TEXT("job_id"), JobId) || JobId.IsEmpty())
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidValue,
+            CortexErrorCodes::InvalidField,
             TEXT("delete_job requires 'job_id'"));
     }
 

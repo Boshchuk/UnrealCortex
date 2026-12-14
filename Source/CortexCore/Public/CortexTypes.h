@@ -11,6 +11,7 @@ namespace CortexErrorCodes
 	static const FString TableNotFound = TEXT("TABLE_NOT_FOUND");
 	static const FString RowNotFound = TEXT("ROW_NOT_FOUND");
 	static const FString AssetNotFound = TEXT("ASSET_NOT_FOUND");
+	static const FString ObjectNotFound = TEXT("OBJECT_NOT_FOUND");
 	static const FString RowAlreadyExists = TEXT("ROW_ALREADY_EXISTS");
 	static const FString InvalidField = TEXT("INVALID_FIELD");
 	static const FString InvalidValue = TEXT("INVALID_VALUE");
@@ -54,6 +55,7 @@ namespace CortexErrorCodes
 	static const FString FunctionExists = TEXT("FUNCTION_EXISTS");
 	static const FString HasReferences = TEXT("HAS_REFERENCES");
 	static const FString WidgetNotFound = TEXT("WIDGET_NOT_FOUND");
+	static const FString WidgetRefStale = TEXT("WIDGET_REF_STALE");
 	static const FString WidgetNameExists = TEXT("WIDGET_NAME_EXISTS");
 	static const FString InvalidWidgetClass = TEXT("INVALID_WIDGET_CLASS");
 	static const FString InvalidParent = TEXT("INVALID_PARENT");
@@ -61,6 +63,7 @@ namespace CortexErrorCodes
 	static const FString AnimationNotFound = TEXT("ANIMATION_NOT_FOUND");
 	static const FString AnimationExists = TEXT("ANIMATION_EXISTS");
 	static const FString TrackNotFound = TEXT("TRACK_NOT_FOUND");
+	static const FString TimelineNotFound = TEXT("TIMELINE_NOT_FOUND");
 	static const FString AnimationBindingNotFound = TEXT("ANIMATION_BINDING_NOT_FOUND");
 	static const FString AnimationBindingAmbiguous = TEXT("ANIMATION_BINDING_AMBIGUOUS");
 	static const FString AnimationBindingUnsupported = TEXT("ANIMATION_BINDING_UNSUPPORTED");
@@ -130,6 +133,7 @@ namespace CortexErrorCodes
 	static const FString GameModeNotFound = TEXT("GAME_MODE_NOT_FOUND");
 	static const FString Timeout = TEXT("TIMEOUT");
 	static const FString NotAvailable = TEXT("NOT_AVAILABLE");
+	static const FString BlueprintBreakpointHit = TEXT("BLUEPRINT_BREAKPOINT_HIT");
 	// QA errors
 	static const FString NavigationFailed = TEXT("NAVIGATION_FAILED");
 	static const FString InteractionFailed = TEXT("INTERACTION_FAILED");

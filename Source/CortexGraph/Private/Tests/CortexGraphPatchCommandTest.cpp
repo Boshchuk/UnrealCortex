@@ -653,13 +653,24 @@ bool FCortexGraphPatchCommandRefusalTest::RunTest(const FString& Parameters)
 	FOperations Operations;
 	Operations.Begin();
 
-	// (a) unknown field: the envelope validator owns the shape and never guesses
+	// (a) unknown field: the router refuses a top-level key the declaration does not list before the
+	// handler loads anything, and Graph still reports the compact (unloaded) outcome envelope.
 	TSharedPtr<FJsonObject> UnknownField = IntentRequest(Fixture.Blueprint, TEXT("00000000-0000-0000-0000-0000000f0004"), nullptr);
 	UnknownField->SetStringField(TEXT("graph_name"), TEXT("EventGraph"));
 	const FCortexCommandResult UnknownResult = Router.Execute(TEXT("graph.apply_patch"), UnknownField);
-	TestFalse(TEXT("an unknown envelope field is refused"), UnknownResult.bSuccess);
-	TestEqual(TEXT("unknown field error code"), UnknownResult.ErrorCode, FString(CortexErrorCodes::InvalidField));
-	AssertCompactRefusal(*this, UnknownResult, TEXT("00000000-0000-0000-0000-0000000f0004"), true, false);
+	TestFalse(TEXT("an undeclared envelope field is refused"), UnknownResult.bSuccess);
+	TestEqual(TEXT("undeclared field error code"), UnknownResult.ErrorCode, FString(CortexErrorCodes::InvalidField));
+	TestTrue(TEXT("the refusal names the undeclared field"), UnknownResult.ErrorMessage.Contains(TEXT("'graph_name'")));
+	AssertCompactRefusal(*this, UnknownResult, TEXT("00000000-0000-0000-0000-0000000f0004"), false, false);
+
+	// (a2) a router-owned (underscore) key bypasses the router check, so the envelope validator owns the shape
+	// and never guesses: the refusal is the compact outcome that names the patch.
+	TSharedPtr<FJsonObject> UnderscoreField = IntentRequest(Fixture.Blueprint, TEXT("00000000-0000-0000-0000-0000000f0004"), nullptr);
+	UnderscoreField->SetStringField(TEXT("_unknown_field"), TEXT("EventGraph"));
+	const FCortexCommandResult UnderscoreResult = Router.Execute(TEXT("graph.apply_patch"), UnderscoreField);
+	TestFalse(TEXT("an unknown router-exempt envelope field is refused by the envelope validator"), UnderscoreResult.bSuccess);
+	TestEqual(TEXT("unknown envelope field error code"), UnderscoreResult.ErrorCode, FString(CortexErrorCodes::InvalidField));
+	AssertCompactRefusal(*this, UnderscoreResult, TEXT("00000000-0000-0000-0000-0000000f0004"), true, false);
 
 	// (b) a flag that cannot be a boolean at all is refused. The engine's JSON DOM coerces
 	// strings and numbers into bools, so only arrays, objects and null are refused here; the MCP
@@ -717,7 +728,7 @@ bool FCortexGraphPatchCommandMissingAssetTest::RunTest(const FString& Parameters
 	Request->SetStringField(TEXT("patch_id"), TEXT("00000000-0000-0000-0000-0000000f0008"));
 	const FCortexCommandResult Result = Router.Execute(TEXT("graph.apply_patch"), Request);
 	TestFalse(TEXT("a missing asset is refused"), Result.bSuccess);
-	TestEqual(TEXT("missing asset error code"), Result.ErrorCode, FString(CortexErrorCodes::AssetNotFound));
+	TestEqual(TEXT("missing asset error code"), Result.ErrorCode, FString(CortexErrorCodes::BlueprintNotFound));
 
 	TSharedPtr<FJsonObject> NoAssetPath = MakeShared<FJsonObject>();
 	const FCortexCommandResult NoPathResult = Router.Execute(TEXT("graph.apply_patch"), NoAssetPath);
@@ -1014,7 +1025,7 @@ bool FCortexGraphPatchCommandSchemaTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("required envelope fields"), FString::Join(ParamNames(*ApplyPatch, true), TEXT(",")),
 		FString(TEXT("asset_path,patch_id,expected_fingerprint")));
 	TestEqual(TEXT("optional envelope fields"), FString::Join(ParamNames(*ApplyPatch, false), TEXT(",")),
-		FString(TEXT("target,nodes,connections,pin_updates,migration,dry_run,compile,save,allow_noop,expected_validation_hash")));
+		FString(TEXT("target,nodes,layout,connections,disconnect,pin_updates,migration,dry_run,compile,save,allow_noop,expected_validation_hash")));
 	TestFalse(TEXT("apply_patch never opts into the rollback-safe contract"),
 		ApplyPatch->bRollbackSafe);
 	TestTrue(TEXT("the published description declares the batch restriction"),
@@ -1031,7 +1042,7 @@ bool FCortexGraphPatchCommandSchemaTest::RunTest(const FString& Parameters)
 	{
 		TestTrue(TEXT("the published node families are the authoring families"),
 			NodesParam->Description.Contains(TEXT(
-				"Supported families: CallFunction, VariableGet, VariableSet, Self, DynamicCast, ConstructObject, Event.")));
+				"Supported families: CallFunction, VariableGet, VariableSet, Self, DynamicCast, ConstructObject, Event, PropertyAccess.")));
 		TestTrue(TEXT("the published nodes parameter declares its conditional requirement"),
 			NodesParam->Description.Contains(TEXT("Required for an authoring request")));
 	}
@@ -1047,7 +1058,7 @@ bool FCortexGraphPatchCommandSchemaTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("the published migration selector names its required target"),
 			MigrationParam->Description.Contains(TEXT("target.implementation")));
 		TestTrue(TEXT("the published migration selector refuses mixed authoring arrays"),
-			MigrationParam->Description.Contains(TEXT("nodes/connections/pin_updates")));
+			MigrationParam->Description.Contains(TEXT("nodes/connections/disconnect/pin_updates")));
 		// T12 published the bounded same-asset transfer; T13 publishes the execution-island prune once
 		// its native path and its own coverage exist.
 		TestTrue(TEXT("copy_subgraph is published"),

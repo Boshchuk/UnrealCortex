@@ -12,8 +12,8 @@ import json
 tools_dir = Path(__file__).parent.parent / "tools"
 sys.path.insert(0, str(tools_dir))
 
+from cortex_mcp.material_expressions import resolve_expression_class
 from material.composites import (
-    _resolve_class_name,
     _validate_spec,
     _build_batch_commands,
     _validate_instance_spec,
@@ -39,28 +39,28 @@ def _extract_tools(connection):
 
 
 class TestClassNameResolution:
-    """Test _resolve_class_name() function."""
+    """Test resolve_expression_class() function."""
 
     def test_short_name_to_full(self):
         """Short name maps to full UE class name."""
-        assert _resolve_class_name("TextureSample") == "MaterialExpressionTextureSample"
-        assert _resolve_class_name("ScalarParameter") == "MaterialExpressionScalarParameter"
-        assert _resolve_class_name("Multiply") == "MaterialExpressionMultiply"
+        assert resolve_expression_class("TextureSample") == "MaterialExpressionTextureSample"
+        assert resolve_expression_class("ScalarParameter") == "MaterialExpressionScalarParameter"
+        assert resolve_expression_class("Multiply") == "MaterialExpressionMultiply"
 
     def test_full_name_passthrough(self):
         """Full class name passes through unchanged."""
-        assert _resolve_class_name("MaterialExpressionCustom") == "MaterialExpressionCustom"
-        assert _resolve_class_name("MaterialExpressionTextureSample") == "MaterialExpressionTextureSample"
+        assert resolve_expression_class("MaterialExpressionCustom") == "MaterialExpressionCustom"
+        assert resolve_expression_class("MaterialExpressionTextureSample") == "MaterialExpressionTextureSample"
 
     def test_unknown_gets_prefix(self):
         """Unknown class name gets MaterialExpression prefix."""
-        assert _resolve_class_name("MyCustomNode") == "MaterialExpressionMyCustomNode"
-        assert _resolve_class_name("FooBar") == "MaterialExpressionFooBar"
+        assert resolve_expression_class("MyCustomNode") == "MaterialExpressionMyCustomNode"
+        assert resolve_expression_class("FooBar") == "MaterialExpressionFooBar"
 
     def test_special_mapping(self):
         """Special mappings like Lerp → LinearInterpolate."""
-        assert _resolve_class_name("Lerp") == "MaterialExpressionLinearInterpolate"
-        assert _resolve_class_name("Desaturation") == "MaterialExpressionDesaturation"
+        assert resolve_expression_class("Lerp") == "MaterialExpressionLinearInterpolate"
+        assert resolve_expression_class("Desaturation") == "MaterialExpressionDesaturation"
 
 
 class TestParamTypeInference:
@@ -176,7 +176,7 @@ class TestInstancesInGraphSpec:
             {
                 "name": "MI_Red",
                 "parameters": {
-                    "BaseColor": {"R": 1, "G": 0, "B": 0},
+                    "BaseColor": {"R": 1, "G": 0, "B": 0, "A": 1},
                     "Roughness": 0.5,
                 },
             },
@@ -360,7 +360,7 @@ class TestBatchCommandsWithInstances:
             {
                 "name": "MI_Red",
                 "parameters": {
-                    "BaseColor": {"R": 1, "G": 0, "B": 0},
+                    "BaseColor": {"R": 1, "G": 0, "B": 0, "A": 1},
                     "Roughness": 0.5,
                 },
             },
@@ -517,23 +517,25 @@ class TestAutoLayoutWarning:
         """If auto_layout fails after successful batch, response should still be success with warning."""
         mock_conn = MagicMock()
 
-        # Call sequence: batch → auto_layout (raises) → get_material → list_nodes → list_connections
+        # The batch's last step (auto_layout) fails; every earlier step succeeded.
         mock_conn.send_command.side_effect = [
-            # Call 1: batch — all steps succeed
             {
                 "success": True,
                 "data": {
                     "results": [
-                        {"index": 0, "success": True, "data": {"asset_path": "/Game/M_Test"}, "timing_ms": 1},
-                        {"index": 1, "success": True, "data": {"node_id": "Expr_0"}, "timing_ms": 1},
+                        {"index": 0, "success": True, "command": "material.create_material",
+                         "data": {"asset_path": "/Game/M_Test"}, "timing_ms": 1},
+                        {"index": 1, "success": True, "command": "material.add_node",
+                         "data": {"node_id": "Expr_0"}, "timing_ms": 1},
+                        {"index": 2, "success": True, "command": "material.connect", "timing_ms": 1},
+                        {"index": 3, "success": False, "command": "material.auto_layout",
+                         "error_message": "graph too complex", "timing_ms": 0},
                     ],
-                    "count": 2,
+                    "count": 4,
                     "total_timing_ms": 2,
                 },
             },
-            # Call 2: auto_layout raises — should be caught, result still success
-            RuntimeError("auto_layout failed: graph too complex"),
-            # Calls 3–5: verification readback
+            # Verification readback
             {"data": {"node_count": 1, "blend_mode": None, "shading_model": None}},
             {"data": {"nodes": [{"expression_class": "MaterialExpressionConstant"}]}},
             {"data": {"connections": []}},
@@ -547,6 +549,46 @@ class TestAutoLayoutWarning:
         assert result["success"] is True
         assert "warnings" in result
         assert any(w["step"] == "auto_layout" for w in result["warnings"])
+
+    def test_native_step_warnings_kept_beside_auto_layout_warning(self):
+        """Native batch step warnings and the composite's own warnings are both reported."""
+        mock_conn = MagicMock()
+        mock_conn.send_command.side_effect = [
+            {
+                "success": True,
+                "data": {
+                    "results": [
+                        {"index": 0, "success": True, "command": "material.create_material",
+                         "data": {"asset_path": "/Game/M_Test"}},
+                        {"index": 1, "success": True, "command": "material.add_node",
+                         "data": {"node_id": "Expr_0"}, "warnings": ["Unknown property 'Foo' ignored"]},
+                        {"index": 2, "success": True, "command": "material.connect"},
+                        {"index": 3, "success": False, "command": "material.auto_layout",
+                         "error_message": "auto_layout failed"},
+                    ],
+                    "total_timing_ms": 2,
+                },
+            },
+            {"data": {"node_count": 1, "blend_mode": None, "shading_model": None}},
+            {"data": {"nodes": [{"expression_class": "MaterialExpressionConstant"}]}},
+            {"data": {"connections": []}},
+        ]
+
+        tool = _extract_tools(mock_conn)["create_material_graph"]
+        result = json.loads(tool(
+            name="M_Test", path="/Game/",
+            nodes=[{"class": "Constant", "name": "A"}],
+            connections=[{"from": "A.0", "to": "Material.BaseColor"}],
+        ))
+
+        assert result["success"] is True
+        steps = [w["step"] for w in result["warnings"]]
+        assert "auto_layout" in steps
+        assert {
+            "step": 1,
+            "command": "material.add_node",
+            "warnings": ["Unknown property 'Foo' ignored"],
+        } in result["warnings"]
 
 
 class TestErrorPropagation:
@@ -618,7 +660,8 @@ class TestFixtures:
 
         # Verify command count matches
         assert len(commands) == len(expected["commands"])
-        assert len(commands) == 24
+        assert len(commands) == 25
+        assert commands[-1]["command"] == "material.auto_layout"
 
         # Verify command types in order
         assert commands[0]["command"] == "material.create_material"
@@ -1033,7 +1076,8 @@ class TestCreateMaterialInstanceTool:
         ))
 
         assert result["success"] is False
-        assert "Invalid spec" in result["error"]
+        assert result["_error"]
+        assert "Invalid spec" in result["_message"]
         mock_conn.send_command.assert_not_called()
 
     def test_batch_failure_cleanup(self):
@@ -1121,6 +1165,43 @@ class TestCreateMaterialInstanceTool:
         assert result["success"] is True
         assert result["parameter_count"] == 0
 
+    def test_success_surfaces_native_step_warnings(self):
+        """A batch step's native warnings reach the instance result, keyed by step."""
+        mock_conn = MagicMock()
+        mock_conn.send_command.side_effect = [
+            {
+                "success": True,
+                "data": {
+                    "results": [
+                        {"index": 0, "success": True, "command": "material.create_instance",
+                         "data": {"asset_path": "/Game/MI_Empty"},
+                         "warnings": ["Parent has no parameter 'Roughness'"]},
+                    ],
+                    "total_timing_ms": 3,
+                },
+            },
+            {
+                "data": {
+                    "name": "MI_Empty",
+                    "asset_path": "/Game/MI_Empty",
+                    "parent_material": "/Game/M_Parent",
+                    "overrides": {"scalar": [], "vector": [], "texture": []},
+                },
+            },
+        ]
+
+        tools = _extract_tools(mock_conn)
+        result = json.loads(tools["create_material_instance"](
+            name="MI_Empty", path="/Game/", parent="/Game/M_Parent", parameters=[],
+        ))
+
+        assert result["success"] is True
+        assert result["warnings"] == [{
+            "step": 0,
+            "command": "material.create_instance",
+            "warnings": ["Parent has no parameter 'Roughness'"],
+        }]
+
     def test_batch_top_level_failure(self):
         """Top-level batch failure returns an error response."""
         mock_conn = MagicMock()
@@ -1137,7 +1218,66 @@ class TestCreateMaterialInstanceTool:
         ))
 
         assert result["success"] is False
-        assert "Batch command rejected" in result["error"]
+        assert result["_error"]
+        assert "Batch command rejected" in result["_message"]
+
+    def test_material_instance_parent_success(self):
+        """create_material_instance forwards a MaterialInstanceConstant parent path and verifies own overrides."""
+        mock_conn = MagicMock()
+        mock_conn.send_command.side_effect = [
+            {
+                "success": True,
+                "data": {
+                    "results": [
+                        {
+                            "index": 0,
+                            "success": True,
+                            "data": {
+                                "asset_path": "/Game/UI/Materials/MI_Child",
+                                "name": "MI_Child",
+                                "parent_material": "/Game/UI/Materials/MI_Example",
+                            },
+                            "timing_ms": 4,
+                        },
+                        {
+                            "index": 1,
+                            "success": True,
+                            "data": {"success_count": 1, "total_count": 1},
+                            "timing_ms": 2,
+                        },
+                    ],
+                    "total_timing_ms": 6,
+                },
+            },
+            {
+                "data": {
+                    "name": "MI_Child",
+                    "asset_path": "/Game/UI/Materials/MI_Child",
+                    "parent_material": "/Game/UI/Materials/MI_Example.MI_Example",
+                    "overrides": {
+                        "scalar": [{"name": "Roughness", "value": 0.25}],
+                        "vector": [],
+                        "texture": [],
+                    },
+                },
+            },
+        ]
+
+        tools = _extract_tools(mock_conn)
+        result = json.loads(tools["create_material_instance"](
+            name="MI_Child",
+            path="/Game/UI/Materials/",
+            parent="/Game/UI/Materials/MI_Example",
+            parameters=[{"name": "Roughness", "type": "scalar", "value": 0.25}],
+        ))
+
+        assert result["success"] is True
+        assert result["parent_material"] == "/Game/UI/Materials/MI_Example"
+        assert result["verification"]["verified"] is True
+        batch_commands = mock_conn.send_command.call_args_list[0].args[1]["commands"]
+        assert batch_commands[0]["command"] == "material.create_instance"
+        assert batch_commands[0]["params"]["parent_material"] == "/Game/UI/Materials/MI_Example"
+        assert "umaterialinstanceconstant" in (tools["create_material_instance"].__doc__ or "").lower()
 
 
 class TestCreateMaterialGraphWithInstances:
@@ -1333,7 +1473,6 @@ class TestMaterialVerificationIntegration:
                     "total_timing_ms": 50,
                 }
             },
-            {"data": {"success": True}},
             {"data": {"node_count": 2, "blend_mode": "Opaque", "shading_model": "DefaultLit"}},
             {"data": {"nodes": [
                 {"expression_class": "MaterialExpressionConstant"},
@@ -1353,6 +1492,38 @@ class TestMaterialVerificationIntegration:
         assert result["success"] is True
         assert result["verification"]["verified"] is True
 
+    def test_alias_class_verifies_against_canonical_readback(self):
+        mock_connection = MagicMock()
+        mock_connection.send_command.side_effect = [
+            {
+                "data": {
+                    "results": [
+                        {"index": 0, "success": True, "data": {"asset_path": "/Game/M_Test"}},
+                        {"index": 1, "success": True, "data": {"node_id": "Expr_0"}},
+                    ],
+                    "total_timing_ms": 50,
+                }
+            },
+            {"data": {"node_count": 1, "blend_mode": "Opaque", "shading_model": "DefaultLit"}},
+            {"data": {"nodes": [
+                {"expression_class": "MaterialExpressionLinearInterpolate"},
+            ]}},
+            {"data": {"connections": []}},
+        ]
+
+        tool = _extract_tools(mock_connection)["create_material_graph"]
+        result = json.loads(tool(
+            name="M_Test",
+            path="/Game/",
+            nodes=[{"name": "Mix", "class": "Lerp"}],
+            connections=[],
+        ))
+
+        assert result["success"] is True
+        assert result["verification"]["verified"] is True
+        assert result["verification"]["checks"]["node_count:LinearInterpolate"]["pass"] is True
+        assert "warning" not in result
+
     def test_readback_failure_degrades_gracefully(self):
         mock_connection = MagicMock()
         mock_connection.send_command.side_effect = [
@@ -1364,7 +1535,6 @@ class TestMaterialVerificationIntegration:
                     "total_timing_ms": 5,
                 }
             },
-            {"data": {"success": True}},
             ConnectionError("TCP dropped"),
         ]
 
@@ -1380,3 +1550,208 @@ class TestMaterialVerificationIntegration:
         assert result["verification"]["verified"] is None
         assert result["verification"]["error_code"] == "READBACK_FAILED"
 
+
+
+# ---------------------------------------------------------------------------
+# Compiled compose (issue 371): material_compose / material_instance_compose
+# accept compile=True and report compile_status on applied success.
+# ---------------------------------------------------------------------------
+
+from cortex_mcp.tcp_client import UECommandError
+from cortex_mcp.tools.composites.material import register_material_compose_tools
+
+_MATERIAL_BATCH_RESULTS = [
+    {"index": 0, "success": True, "command": "material.create_material",
+     "data": {"asset_path": "/Game/M_Test"}},
+    {"index": 1, "success": True, "command": "material.add_node", "data": {"node_id": "Expr_0"}},
+    {"index": 2, "success": True, "command": "material.connect"},
+    {"index": 3, "success": True, "command": "material.auto_layout"},
+]
+
+_INSTANCE_BATCH_RESULTS = [
+    {"index": 0, "success": True, "command": "material.create_instance",
+     "data": {"asset_path": "/Game/MI_Test"}},
+]
+
+
+def _extract_compose_tools(connection):
+    """Register the consolidated compose tools through the real wrapper module."""
+    tools = {}
+
+    class MockMCP:
+        def tool(self, name=None, description=None, **_kwargs):
+            def decorator(fn):
+                tools[name or fn.__name__] = fn
+                return fn
+
+            return decorator
+
+    register_material_compose_tools(MockMCP(), connection)
+    return tools
+
+
+def _compile_aware_connection(batch_results, compile_reply=None, compile_exc=None):
+    """Fake editor connection; compile_* selects what material.compile answers or raises."""
+    calls = []
+
+    def send(command, params=None, timeout=None):
+        calls.append((command, params, timeout))
+        if command == "batch":
+            return {"success": True, "data": {"results": batch_results, "total_timing_ms": 7}}
+        if command == "material.compile":
+            if compile_exc is not None:
+                raise compile_exc
+            return compile_reply
+        if command == "material.get_material":
+            return {"data": {"node_count": 1, "blend_mode": None, "shading_model": None}}
+        if command == "material.list_nodes":
+            return {"data": {"nodes": [{"expression_class": "MaterialExpressionConstant"}]}}
+        if command == "material.list_connections":
+            return {"data": {"connections": []}}
+        if command == "material.get_instance":
+            return {"data": {"overrides": {}}}
+        if command in {"material.delete_material", "material.delete_instance"}:
+            return {"success": True, "data": {}}
+        raise AssertionError(f"unexpected command {command}")
+
+    connection = MagicMock()
+    connection.send_command.side_effect = send
+    return connection, calls
+
+
+def _compose_material(tools, compile=False, dry_run=False):
+    return json.loads(tools["material_compose"](
+        name="M_Test",
+        path="/Game/",
+        nodes=[{"name": "A", "class": "Constant"}],
+        connections=[{"from": "A.0", "to": "Material.BaseColor"}],
+        compile=compile,
+        dry_run=dry_run,
+    ))
+
+
+def _compose_instance(tools, compile=False, dry_run=False):
+    return json.loads(tools["material_instance_compose"](
+        name="MI_Test",
+        path="/Game/",
+        parent="/Game/M_Test",
+        parameters=[],
+        compile=compile,
+        dry_run=dry_run,
+    ))
+
+
+class TestComposeCompileMaterial:
+    def test_default_reports_deferred_without_compile_call(self):
+        connection, calls = _compile_aware_connection(_MATERIAL_BATCH_RESULTS)
+        result = _compose_material(_extract_compose_tools(connection))
+
+        assert result["success"] is True
+        assert result["compile_status"] == "deferred"
+        assert not any(call[0] == "material.compile" for call in calls)
+        assert "shader_errors" not in result
+        assert "compile_error" not in result
+
+    def test_compile_merges_compiled_status_and_targets_created_asset(self):
+        connection, calls = _compile_aware_connection(
+            _MATERIAL_BATCH_RESULTS,
+            compile_reply={"success": True, "data": {"compile_status": "compiled", "shader_errors": []}},
+        )
+        result = _compose_material(_extract_compose_tools(connection), compile=True)
+
+        assert result["success"] is True
+        assert result["compile_status"] == "compiled"
+        assert "shader_errors" not in result
+        assert "compile_error" not in result
+        compile_calls = [call for call in calls if call[0] == "material.compile"]
+        assert compile_calls == [("material.compile", {"asset_path": "/Game/M_Test"}, 1800.0)]
+
+    def test_shader_failure_merges_errors_and_keeps_the_asset(self):
+        connection, calls = _compile_aware_connection(
+            _MATERIAL_BATCH_RESULTS,
+            compile_reply={
+                "success": True,
+                "data": {"compile_status": "failed", "shader_errors": ["TextureSample> Missing input texture"]},
+            },
+        )
+        result = _compose_material(_extract_compose_tools(connection), compile=True)
+
+        assert result["success"] is True
+        assert result["asset_path"] == "/Game/M_Test"
+        assert result["compile_status"] == "failed"
+        assert result["shader_errors"] == ["TextureSample> Missing input texture"]
+        assert "compile_error" not in result
+        assert not any(call[0] == "material.delete_material" for call in calls)
+
+    def test_native_refusal_is_reported_as_compile_error(self):
+        connection, calls = _compile_aware_connection(
+            _MATERIAL_BATCH_RESULTS,
+            compile_exc=UECommandError("material.compile", "MATERIAL_NOT_FOUND", "not found"),
+        )
+        result = _compose_material(_extract_compose_tools(connection), compile=True)
+
+        assert result["success"] is True
+        assert result["asset_path"] == "/Game/M_Test"
+        assert result["compile_status"] == "failed"
+        assert "not found" in result["compile_error"]
+        assert "shader_errors" not in result
+        assert not any(call[0] == "material.delete_material" for call in calls)
+
+    def test_transport_failure_is_reported_as_compile_error(self):
+        connection, _calls = _compile_aware_connection(
+            _MATERIAL_BATCH_RESULTS, compile_exc=ConnectionError("TCP dropped"))
+        result = _compose_material(_extract_compose_tools(connection), compile=True)
+
+        assert result["success"] is True
+        assert result["compile_status"] == "failed"
+        assert "TCP dropped" in result["compile_error"]
+        assert "shader_errors" not in result
+
+    def test_dry_run_never_compiles(self):
+        connection, calls = _compile_aware_connection(_MATERIAL_BATCH_RESULTS)
+        result = _compose_material(_extract_compose_tools(connection), compile=True, dry_run=True)
+
+        assert result["success"] is True
+        assert calls == []
+        assert "compile_status" not in result
+
+
+class TestComposeCompileInstance:
+    def test_default_reports_deferred_without_compile_call(self):
+        connection, calls = _compile_aware_connection(_INSTANCE_BATCH_RESULTS)
+        result = _compose_instance(_extract_compose_tools(connection))
+
+        assert result["success"] is True
+        assert result["compile_status"] == "deferred"
+        assert not any(call[0] == "material.compile" for call in calls)
+
+    def test_compile_merges_compiled_status_and_targets_created_instance(self):
+        connection, calls = _compile_aware_connection(
+            _INSTANCE_BATCH_RESULTS,
+            compile_reply={"success": True, "data": {"compile_status": "compiled", "shader_errors": []}},
+        )
+        result = _compose_instance(_extract_compose_tools(connection), compile=True)
+
+        assert result["compile_status"] == "compiled"
+        compile_calls = [call for call in calls if call[0] == "material.compile"]
+        assert compile_calls == [("material.compile", {"asset_path": "/Game/MI_Test"}, 1800.0)]
+
+    def test_shader_failure_keeps_the_instance(self):
+        connection, calls = _compile_aware_connection(
+            _INSTANCE_BATCH_RESULTS,
+            compile_reply={"success": True, "data": {"compile_status": "failed", "shader_errors": ["bad shader"]}},
+        )
+        result = _compose_instance(_extract_compose_tools(connection), compile=True)
+
+        assert result["success"] is True
+        assert result["compile_status"] == "failed"
+        assert result["shader_errors"] == ["bad shader"]
+        assert not any(call[0] == "material.delete_instance" for call in calls)
+
+    def test_dry_run_never_compiles(self):
+        connection, calls = _compile_aware_connection(_INSTANCE_BATCH_RESULTS)
+        result = _compose_instance(_extract_compose_tools(connection), compile=True, dry_run=True)
+
+        assert result["success"] is True
+        assert calls == []
+        assert "compile_status" not in result

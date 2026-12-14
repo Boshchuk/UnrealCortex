@@ -29,13 +29,12 @@
 #include "K2Node_FunctionResult.h"
 #include "ScopedTransaction.h"
 #include "UObject/UObjectGlobals.h"
-#include "ObjectTools.h"
-#include "Misc/TextBuffer.h"
 #include "Misc/Paths.h"
 #include "Editor.h"
 #include "Engine/World.h"
 #include "Engine/LevelScriptBlueprint.h"
 #include "UObject/ObjectRedirector.h"
+#include "UObject/UnrealType.h"
 
 namespace CortexBPAssetOpsPrivate
 {
@@ -44,16 +43,64 @@ FString NormalizeBlueprintContentPath(const FString& AssetPath)
 	return FCortexEditorUtils::NormalizeMountedContentPath(AssetPath);
 }
 
+/** The name a reflected enum property holds, or empty when the property or its enum is absent. */
+FString ReadReflectedEnumName(const UObject* Object, const TCHAR* PropertyName)
+{
+	const FEnumProperty* EnumProperty = Object != nullptr
+		? CastField<FEnumProperty>(Object->GetClass()->FindPropertyByName(PropertyName)) : nullptr;
+	if (EnumProperty == nullptr || EnumProperty->GetEnum() == nullptr || EnumProperty->GetUnderlyingProperty() == nullptr)
+	{
+		return FString();
+	}
+	return EnumProperty->GetEnum()->GetNameStringByValue(
+		EnumProperty->GetUnderlyingProperty()->GetSignedIntPropertyValue(
+			EnumProperty->ContainerPtrToValuePtr<void>(Object)));
+}
+
+/**
+ * The UMG compiler's tick prediction for a Widget Blueprint, read from the same UWidgetBlueprint properties the
+ * Asset Registry tags carry. graph_metrics.has_tick only measures Blueprint Tick events, so this is what makes a
+ * native parent without DisableNativeTick (which starts per-frame ticking) visible to inspection.
+ * Read-only: never compiles or dirties the asset; is_compiled already signals a stale value.
+ */
+void AppendWidgetTickInfo(const UBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Info)
+{
+	if (!Info.IsValid() || !FCortexBPAssetOps::IsWidgetBlueprint(Blueprint))
+	{
+		return;
+	}
+	const FString Frequency = ReadReflectedEnumName(Blueprint, TEXT("TickFrequency"));
+	if (!Frequency.IsEmpty())
+	{
+		Info->SetStringField(TEXT("tick_frequency"), Frequency);
+	}
+	const FString Prediction = ReadReflectedEnumName(Blueprint, TEXT("TickPrediction"));
+	if (!Prediction.IsEmpty())
+	{
+		Info->SetStringField(TEXT("tick_prediction"), Prediction);
+	}
+	if (const FStrProperty* Reason = CastField<FStrProperty>(Blueprint->GetClass()->FindPropertyByName(TEXT("TickPredictionReason"))))
+	{
+		Info->SetStringField(TEXT("tick_prediction_reason"), Reason->GetPropertyValue_InContainer(Blueprint));
+	}
+}
+
+/** Batch mode names each target in items; a top-level asset_path would be silently ignored. */
+bool RejectMixedBatchAndSingleTarget(const TSharedPtr<FJsonObject>& Params, FCortexCommandResult& OutError)
+{
+	if (Params.IsValid() && Params->HasField(TEXT("items")) && Params->HasField(TEXT("asset_path")))
+	{
+		OutError = FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("items and asset_path are mutually exclusive; batch items name target"));
+		return true;
+	}
+	return false;
+}
+
 FString NormalizeBlueprintDirectoryPath(const FString& DirectoryPath)
 {
 	return FCortexEditorUtils::NormalizeMountedContentPath(DirectoryPath);
-}
-
-bool IsGeneratedClassPath(const FString& AssetPath)
-{
-	const FString ObjectPath = FPackageName::ExportTextPathToObjectPath(AssetPath);
-	const FString ObjectName = FPackageName::ObjectPathToObjectName(ObjectPath);
-	return ObjectPath.Contains(TEXT(".")) && ObjectName.EndsWith(TEXT("_C"));
 }
 
 bool TryResolveLevelBlueprintMapPackagePath(const FString& AssetPath, FString& OutMapPackagePath)
@@ -164,6 +211,7 @@ bool EnsureRedirectorPackage(const FString& SourcePackagePath, UObject* Destinat
 
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
 	if (!UPackage::SavePackage(RedirectorPackage, Redirector, *RedirectorFilename, SaveArgs))
 	{
 		OutError = FString::Printf(TEXT("Failed to save redirector package: %s"), *SourcePackagePath);
@@ -315,67 +363,29 @@ UBlueprint* FCortexBPAssetOps::LoadBlueprint(const FString& AssetPath, FString& 
 		return LSB;
 	}
 
-	if (CortexBPAssetOpsPrivate::IsGeneratedClassPath(AssetPath))
+	// Package path, Blueprint object path and generated class path of the same asset are accepted.
+	UObject* LoadedAsset = nullptr;
+	FString ResolvedPath;
+	const FCortexEditorUtils::EAssetPathStatus Status =
+		FCortexEditorUtils::FindAssetObject(AssetPath, UBlueprint::StaticClass(), LoadedAsset, ResolvedPath);
+	if (Status == FCortexEditorUtils::EAssetPathStatus::WrongClass)
 	{
-		OutError = FString::Printf(TEXT("Generated Blueprint class paths are not Blueprint asset paths: %s"), *AssetPath);
+		OutError = FString::Printf(TEXT("Asset at path %s is not a Blueprint"), *AssetPath);
+		return nullptr;
+	}
+	if (Status != FCortexEditorUtils::EAssetPathStatus::Found)
+	{
+		OutError = FString::Printf(
+			TEXT("Blueprint not found at path: %s (accepted: package path, Blueprint object path, or generated class path)"),
+			*AssetPath);
 		return nullptr;
 	}
 
-	const FString NormalizedPath = CortexBPAssetOpsPrivate::NormalizeBlueprintContentPath(AssetPath);
-	if (NormalizedPath.IsEmpty())
-	{
-		OutError = TEXT("Blueprint asset path is empty");
-		return nullptr;
-	}
-
-	// Check if the asset is already in memory at the original path (e.g. transient BPs in tests)
-	// before disk lookup, while preserving explicit mounted roots.
-	if (NormalizedPath.StartsWith(TEXT("/")))
-	{
-		const FString OrigPkgName = FPackageName::ObjectPathToPackageName(NormalizedPath);
-		if (FindPackage(nullptr, *OrigPkgName))
-		{
-			UBlueprint* InMemoryBP = FindObject<UBlueprint>(nullptr, *NormalizedPath);
-			if (InMemoryBP)
-			{
-				return InMemoryBP;
-			}
-		}
-	}
-
-	// Check if package exists before LoadObject to avoid SkipPackage warnings
-	const FString PkgName = FPackageName::ObjectPathToPackageName(NormalizedPath);
-	if (!CortexBPAssetOpsPrivate::DoesBlueprintPackageExist(PkgName))
-	{
-		OutError = FString::Printf(TEXT("Blueprint not found at path: %s"), *NormalizedPath);
-		return nullptr;
-	}
-
-	UObject* LoadedAsset = LoadObject<UBlueprint>(nullptr, *NormalizedPath);
-	if (!LoadedAsset)
-	{
-		OutError = FString::Printf(TEXT("Blueprint not found at path: %s"), *NormalizedPath);
-		return nullptr;
-	}
-
-	UBlueprint* BP = Cast<UBlueprint>(LoadedAsset);
-	if (!BP)
-	{
-		OutError = FString::Printf(TEXT("Asset at path %s is not a Blueprint"), *NormalizedPath);
-		return nullptr;
-	}
-
-	return BP;
+	return Cast<UBlueprint>(LoadedAsset);
 }
 
 bool FCortexBPAssetOps::ValidateWritableBlueprintAssetPath(const FString& AssetPath, FString& OutError)
 {
-	if (CortexBPAssetOpsPrivate::IsGeneratedClassPath(AssetPath))
-	{
-		OutError = FString::Printf(TEXT("Generated Blueprint class paths are not Blueprint asset paths: %s"), *AssetPath);
-		return false;
-	}
-
 	const FString PackagePath = FPackageName::ObjectPathToPackageName(
 		CortexBPAssetOpsPrivate::NormalizeBlueprintContentPath(AssetPath));
 	return CortexBPAssetOpsPrivate::ValidateWritableBlueprintPath(PackagePath, OutError);
@@ -560,6 +570,12 @@ FString FCortexBPAssetOps::DetermineBlueprintType(const UBlueprint* BP)
 	Input.ImmediateParent = BP->ParentClass;
 	Input.NativeParent = FindNativeAncestor(BP->ParentClass);
 	return ClassifyBlueprint(Input);
+}
+
+bool FCortexBPAssetOps::IsWidgetBlueprint(const UBlueprint* Blueprint)
+{
+	static const UClass* WidgetBlueprintClass = FindObject<UClass>(nullptr, TEXT("/Script/UMGEditor.WidgetBlueprint"));
+	return WidgetBlueprintClass != nullptr && Blueprint != nullptr && Blueprint->IsA(WidgetBlueprintClass);
 }
 
 namespace
@@ -931,15 +947,26 @@ FCortexCommandResult FCortexBPAssetOps::Create(const TSharedPtr<FJsonObject>& Pa
 		return Result;
 	}
 
-	// Check if asset already exists (guard with FindPackage/DoesPackageExist to avoid warnings)
+	// Check if an asset of any class already holds the name (guard with FindPackage/DoesPackageExist to avoid warnings)
 	const FString ExistingPkgName = FPackageName::ObjectPathToPackageName(PackagePath);
 	const bool bPackageExists = CortexBPAssetOpsPrivate::DoesBlueprintPackageExist(ExistingPkgName);
-	UObject* ExistingAsset = bPackageExists ? LoadObject<UBlueprint>(nullptr, *PackagePath) : nullptr;
+	UObject* ExistingAsset = bPackageExists
+		? LoadObject<UObject>(nullptr, *FString::Printf(TEXT("%s.%s"), *PackagePath, *Name))
+		: nullptr;
 	if (ExistingAsset)
 	{
 		Result.bSuccess = false;
-		Result.ErrorCode = CortexErrorCodes::BlueprintAlreadyExists;
-		Result.ErrorMessage = FString::Printf(TEXT("Blueprint already exists at path: %s"), *PackagePath);
+		if (ExistingAsset->IsA<UBlueprint>())
+		{
+			Result.ErrorCode = CortexErrorCodes::BlueprintAlreadyExists;
+			Result.ErrorMessage = FString::Printf(TEXT("Blueprint already exists at path: %s"), *PackagePath);
+		}
+		else
+		{
+			Result.ErrorCode = CortexErrorCodes::AssetAlreadyExists;
+			Result.ErrorMessage = FString::Printf(TEXT("A %s asset already exists at path: %s"),
+				*ExistingAsset->GetClass()->GetName(), *PackagePath);
+		}
 		return Result;
 	}
 
@@ -1009,17 +1036,18 @@ FCortexCommandResult FCortexBPAssetOps::Create(const TSharedPtr<FJsonObject>& Pa
 	if (!CortexBPAssetOpsPrivate::TryResolveBlueprintPackageFilename(PackagePath, PackageFilename))
 	{
 		Result.bSuccess = false;
-		Result.ErrorCode = CortexErrorCodes::SerializationError;
+		Result.ErrorCode = CortexErrorCodes::SaveFailed;
 		Result.ErrorMessage = FString::Printf(TEXT("Failed to resolve Blueprint package filename: %s"), *PackagePath);
 		return Result;
 	}
 
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
 	if (!UPackage::SavePackage(Package, NewBP, *PackageFilename, SaveArgs))
 	{
 		Result.bSuccess = false;
-		Result.ErrorCode = CortexErrorCodes::SerializationError;
+		Result.ErrorCode = CortexErrorCodes::SaveFailed;
 		Result.ErrorMessage = FString::Printf(TEXT("Failed to save Blueprint package: %s"), *PackagePath);
 		return Result;
 	}
@@ -1117,6 +1145,26 @@ FCortexCommandResult FCortexBPAssetOps::List(const TSharedPtr<FJsonObject>& Para
 		}
 	}
 
+	// An empty or null 'name_filter' means "no name filter"; otherwise it is a case-insensitive substring of the asset
+	// name (issue 341: finding a Blueprint by name no longer needs a filesystem search or a loaded scope).
+	FString NameFilter;
+	if (Params.IsValid() && Params->HasField(TEXT("name_filter")))
+	{
+		const TSharedPtr<FJsonValue> NameFilterValue = Params->TryGetField(TEXT("name_filter"));
+		if (NameFilterValue.IsValid() && !NameFilterValue->IsNull())
+		{
+			// A number or boolean converts to text, so the declared type is checked rather than coerced.
+			if (NameFilterValue->Type != EJson::String)
+			{
+				Result.bSuccess = false;
+				Result.ErrorCode = CortexErrorCodes::InvalidField;
+				Result.ErrorMessage = TEXT("'name_filter' must be a string (case-insensitive substring of the Blueprint asset name)");
+				return Result;
+			}
+			NameFilter = NameFilterValue->AsString();
+		}
+	}
+
 	// Query AssetRegistry for all Blueprint assets
 	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry");
 	IAssetRegistry& AssetRegistry = AssetRegistryModule.Get();
@@ -1144,7 +1192,9 @@ FCortexCommandResult FCortexBPAssetOps::List(const TSharedPtr<FJsonObject>& Para
 
 		TArray<FString> PathsToScan;
 		PathsToScan.Add(PathFilter);
-		AssetRegistry.ScanPathsSynchronous(PathsToScan, true);
+		// No forced rescan: saved assets are already registered; only not-yet-scanned paths
+		// need discovery (issue #224).
+		AssetRegistry.ScanPathsSynchronous(PathsToScan, false);
 	}
 
 	AssetRegistry.GetAssets(Filter, BlueprintAssets);
@@ -1155,6 +1205,10 @@ FCortexCommandResult FCortexBPAssetOps::List(const TSharedPtr<FJsonObject>& Para
 	{
 		const FBlueprintListRowInfo RowInfo = DescribeBlueprintAssetData(AssetData);
 		if ((!TypeFilter.IsEmpty() && RowInfo.Type != TypeFilter) || ExcludedTypes.Contains(RowInfo.Type))
+		{
+			continue;
+		}
+		if (!NameFilter.IsEmpty() && !AssetData.AssetName.ToString().Contains(NameFilter, ESearchCase::IgnoreCase))
 		{
 			continue;
 		}
@@ -1205,6 +1259,10 @@ FCortexCommandResult FCortexBPAssetOps::GetInfo(const TSharedPtr<FJsonObject>& P
 	// Parse compact flag (default true — omit empty arrays and source field)
 	bool bCompact = true;
 	Params->TryGetBoolField(TEXT("compact"), bCompact);
+	// Inherited functions are opt-in (issue #225): the default read lists the Blueprint's own
+	// callables only, so a parent-heavy class no longer dominates the response.
+	bool bIncludeInherited = false;
+	Params->TryGetBoolField(TEXT("include_inherited"), bIncludeInherited);
 
 	// Load Blueprint
 	FString LoadError;
@@ -1235,6 +1293,9 @@ FCortexCommandResult FCortexBPAssetOps::GetInfo(const TSharedPtr<FJsonObject>& P
 	// Compilation status
 	bool bIsCompiled = (BP->Status == BS_UpToDate || BP->Status == BS_UpToDateWithWarnings);
 	InfoObj->SetBoolField(TEXT("is_compiled"), bIsCompiled);
+
+	// Widget Blueprints: the UMG compiler's tick prediction (same values as the Asset Registry tags).
+	CortexBPAssetOpsPrivate::AppendWidgetTickInfo(BP, InfoObj);
 
 	// Variables
 	TArray<TSharedPtr<FJsonValue>> VariablesArray;
@@ -1312,7 +1373,7 @@ FCortexCommandResult FCortexBPAssetOps::GetInfo(const TSharedPtr<FJsonObject>& P
 		{
 			FuncObj->SetArrayField(TEXT("outputs"), OutputsArr);
 		}
-		if (!bCompact)
+		if (!bCompact || bIncludeInherited)
 		{
 			FuncObj->SetStringField(TEXT("source"), TEXT("blueprint"));
 		}
@@ -1320,9 +1381,7 @@ FCortexCommandResult FCortexBPAssetOps::GetInfo(const TSharedPtr<FJsonObject>& P
 		FunctionsArray.Add(MakeShared<FJsonValueObject>(FuncObj));
 	}
 
-	// Inherited functions — included by default for AI agent discoverability
-	bool bIncludeInherited = true;
-	Params->TryGetBoolField(TEXT("include_inherited"), bIncludeInherited);
+
 
 	if (bIncludeInherited && BP->ParentClass)
 	{
@@ -1399,7 +1458,7 @@ FCortexCommandResult FCortexBPAssetOps::GetInfo(const TSharedPtr<FJsonObject>& P
 			{
 				FuncObj->SetArrayField(TEXT("outputs"), OutputsArr);
 			}
-			if (!bCompact)
+			if (!bCompact || bIncludeInherited)
 			{
 				FuncObj->SetStringField(TEXT("source"), TEXT("inherited"));
 			}
@@ -1426,6 +1485,33 @@ FCortexCommandResult FCortexBPAssetOps::GetInfo(const TSharedPtr<FJsonObject>& P
 	}
 	InfoObj->SetArrayField(TEXT("graphs"), GraphsArray);
 
+	// Interfaces this Blueprint itself implements (#277); interfaces inherited from the parent are not listed.
+	TArray<TSharedPtr<FJsonValue>> InterfacesArray;
+	for (const FBPInterfaceDescription& Description : BP->ImplementedInterfaces)
+	{
+		if (Description.Interface == nullptr)
+		{
+			continue;
+		}
+		const UBlueprintGeneratedClass* const InterfaceBlueprintClass = Cast<UBlueprintGeneratedClass>(Description.Interface.Get());
+		const UBlueprint* const InterfaceBlueprint = InterfaceBlueprintClass != nullptr
+			? Cast<UBlueprint>(InterfaceBlueprintClass->ClassGeneratedBy) : nullptr;
+		TSharedPtr<FJsonObject> InterfaceObj = MakeShared<FJsonObject>();
+		InterfaceObj->SetStringField(TEXT("name"), InterfaceBlueprint != nullptr ? InterfaceBlueprint->GetName() : Description.Interface->GetName());
+		InterfaceObj->SetStringField(TEXT("path"), InterfaceBlueprint != nullptr ? InterfaceBlueprint->GetPathName() : Description.Interface->GetPathName());
+		InterfaceObj->SetBoolField(TEXT("is_blueprint"), InterfaceBlueprintClass != nullptr);
+		TArray<TSharedPtr<FJsonValue>> ImplementationGraphs;
+		for (const UEdGraph* Graph : Description.Graphs)
+		{
+			if (Graph != nullptr)
+			{
+				ImplementationGraphs.Add(MakeShared<FJsonValueString>(Graph->GetName()));
+			}
+		}
+		InterfaceObj->SetArrayField(TEXT("implementation_graphs"), ImplementationGraphs);
+		InterfacesArray.Add(MakeShared<FJsonValueObject>(InterfaceObj));
+	}
+	InfoObj->SetArrayField(TEXT("interfaces"), InterfacesArray);
 	// Return success
 	Result.bSuccess = true;
 	Result.Data = InfoObj;
@@ -1464,6 +1550,22 @@ FCortexCommandResult FCortexBPAssetOps::Delete(const TSharedPtr<FJsonObject>& Pa
 		);
 	}
 
+	// LoadBlueprint resolves through a UObjectRedirector, so the loaded Blueprint can live in a
+	// different package than the requested one. The mount check above only validated the redirector's
+	// own path, so deleting here would delete the redirector's destination under the wrong guards.
+	const FString RequestedPackageName = FPackageName::ObjectPathToPackageName(
+		CortexBPAssetOpsPrivate::NormalizeBlueprintContentPath(AssetPath));
+	const FString LoadedBlueprintPackage = Blueprint->GetOutermost()->GetName();
+	if (!LoadedBlueprintPackage.Equals(RequestedPackageName, ESearchCase::IgnoreCase))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			FString::Printf(
+				TEXT("'%s' is a redirector to '%s'. Delete the destination by its own path."),
+				*RequestedPackageName,
+				*LoadedBlueprintPackage));
+	}
+
 	// Check for references unless force is true
 	if (!bForce)
 	{
@@ -1495,59 +1597,17 @@ FCortexCommandResult FCortexBPAssetOps::Delete(const TSharedPtr<FJsonObject>& Pa
 		}
 	}
 
-	FScopedTransaction Transaction(FText::FromString(
-		FString::Printf(TEXT("Cortex: Delete Blueprint %s"), *Blueprint->GetName())
-	));
-
-	// Get package file path BEFORE destroying
-	UPackage* Package = Blueprint->GetOutermost();
-	FString PackageFilename = FPackageName::LongPackageNameToFilename(
-		Package->GetName(), FPackageName::GetAssetPackageExtension());
-
-	// Delete the .uasset file from disk first.
-	if (FPlatformFileManager::Get().GetPlatformFile().FileExists(*PackageFilename))
-	{
-		IFileManager::Get().Delete(*PackageFilename);
-	}
-
-	// Prevent a LogAssetRegistry warning caused by a race between ForceDeleteObjects and
-	// the file watcher. ForceDeleteObjects calls AssetDeleted, which calls AddEmptyPackage
-	// only when UPackage::IsEmptyPackage returns true (i.e. no other RF_Public assets
-	// remain in the package). A pending FCA_Added event — queued by SavePackage when the
-	// asset was originally created — fires on the next engine tick; if the package is in
-	// CachedEmptyPackages at that point, the warning fires.
-	//
-	// Fix: place a temporary guard object (RF_Public, not an asset in the registry) in
-	// the package so IsEmptyPackage returns false, skipping AddEmptyPackage entirely.
-	// The guard is cleared and marked as garbage immediately after ForceDeleteObjects;
-	// the subsequent FCA_Removed event (from the file deletion above) cleans up any
-	// remaining registry state.
-	UTextBuffer* DeleteGuard = nullptr;
-	if (IsValid(Package))
-	{
-		DeleteGuard = NewObject<UTextBuffer>(Package, TEXT("__CortexDeleteGuard__"), RF_Public);
-	}
-
-	// Use ObjectTools for proper asset deletion (handles GC coordination, references)
+	// Delete the asset in memory first: the shared helper removes the package file only for assets the
+	// editor actually deleted, so an engine refusal (for example an open editor veto) cannot leave the
+	// object loaded with its file already gone.
 	TArray<UObject*> ObjectsToDelete;
 	ObjectsToDelete.Add(Blueprint);
-	int32 DeletedCount = ObjectTools::ForceDeleteObjects(ObjectsToDelete, false);
-
-	// Remove the guard — strip asset flags so it is invisible to IsAsset() queries.
-	// ForceDeleteObjects purges the undo buffer which may temporarily root objects,
-	// so we avoid MarkAsGarbage() to prevent an IsRooted() assertion. The guard has
-	// no external references and no RF_Standalone, so GC collects it naturally when
-	// the package is unloaded after the file watcher processes FCA_Removed.
-	if (DeleteGuard)
-	{
-		DeleteGuard->ClearFlags(RF_Public | RF_Standalone);
-	}
-
-	if (DeletedCount == 0)
+	const TArray<FString> DeleteErrors = FCortexEditorUtils::DeleteLoadedAssets(ObjectsToDelete);
+	if (DeleteErrors.Num() > 0 && !DeleteErrors[0].IsEmpty())
 	{
 		return FCortexCommandRouter::Error(
 			CortexErrorCodes::SerializationError,
-			FString::Printf(TEXT("Failed to delete Blueprint: %s (may have references)"), *AssetPath)
+			DeleteErrors[0]
 		);
 	}
 
@@ -1604,15 +1664,16 @@ FCortexCommandResult FCortexBPAssetOps::Duplicate(const TSharedPtr<FJsonObject>&
 		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, ValidationError);
 	}
 
-	// Check if destination already exists
+	// Check if an asset of any class already holds the destination name
 	if (CortexBPAssetOpsPrivate::DoesBlueprintPackageExist(NewPackagePath))
 	{
-		UObject* ExistingAsset = LoadObject<UBlueprint>(nullptr, *NewPackagePath);
+		UObject* ExistingAsset = LoadObject<UObject>(nullptr, *FString::Printf(TEXT("%s.%s"), *NewPackagePath, *NewName));
 		if (ExistingAsset != nullptr)
 		{
+			const bool bIsBlueprint = ExistingAsset->IsA<UBlueprint>();
 			return FCortexCommandRouter::Error(
-				CortexErrorCodes::BlueprintAlreadyExists,
-				FString::Printf(TEXT("Asset already exists: %s"), *NewPackagePath)
+				bIsBlueprint ? CortexErrorCodes::BlueprintAlreadyExists : CortexErrorCodes::AssetAlreadyExists,
+				FString::Printf(TEXT("Asset already exists: %s (%s)"), *NewPackagePath, *ExistingAsset->GetClass()->GetName())
 			);
 		}
 	}
@@ -1654,6 +1715,11 @@ FCortexCommandResult FCortexBPAssetOps::Compile(const TSharedPtr<FJsonObject>& P
 {
 	if (Params.IsValid() && Params->HasField(TEXT("items")))
 	{
+		FCortexCommandResult MixedModeError;
+		if (CortexBPAssetOpsPrivate::RejectMixedBatchAndSingleTarget(Params, MixedModeError))
+		{
+			return MixedModeError;
+		}
 		FCortexBatchMutationRequest Request;
 		FCortexCommandResult ParseError;
 		if (!FCortexBatchMutation::ParseRequest(Params, TEXT("asset_path"), Request, ParseError))
@@ -1716,6 +1782,11 @@ FCortexCommandResult FCortexBPAssetOps::Save(const TSharedPtr<FJsonObject>& Para
 {
 	if (Params.IsValid() && Params->HasField(TEXT("items")))
 	{
+		FCortexCommandResult MixedModeError;
+		if (CortexBPAssetOpsPrivate::RejectMixedBatchAndSingleTarget(Params, MixedModeError))
+		{
+			return MixedModeError;
+		}
 		FCortexBatchMutationRequest Request;
 		FCortexCommandResult ParseError;
 		if (!FCortexBatchMutation::ParseRequest(Params, TEXT("asset_path"), Request, ParseError))
@@ -1772,19 +1843,20 @@ FCortexCommandResult FCortexBPAssetOps::Save(const TSharedPtr<FJsonObject>& Para
 	if (!CortexBPAssetOpsPrivate::TryResolveBlueprintPackageFilename(Package->GetName(), PackageFilename))
 	{
 		return FCortexCommandRouter::Error(
-			CortexErrorCodes::SerializationError,
+			CortexErrorCodes::SaveFailed,
 			FString::Printf(TEXT("Failed to resolve Blueprint package filename: %s"), *Package->GetName())
 		);
 	}
 
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
 	bool bSaved = UPackage::SavePackage(Package, Blueprint, *PackageFilename, SaveArgs);
 
 	if (!bSaved)
 	{
 		return FCortexCommandRouter::Error(
-			CortexErrorCodes::SerializationError,
+			CortexErrorCodes::SaveFailed,
 			FString::Printf(TEXT("Failed to save Blueprint: %s"), *AssetPath)
 		);
 	}

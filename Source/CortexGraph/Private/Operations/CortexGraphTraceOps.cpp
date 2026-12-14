@@ -2,6 +2,7 @@
 
 #include "Operations/CortexGraphNodeOps.h"
 #include "CortexCommandRouter.h"
+#include "CortexSafeFileContract.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "EdGraph/EdGraph.h"
@@ -9,6 +10,7 @@
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
+#include "K2Node.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_Composite.h"
 #include "K2Node_CustomEvent.h"
@@ -303,6 +305,149 @@ FCortexCommandResult RunTrace(const TSharedPtr<FJsonObject>& Params, bool bExecO
 	return FCortexCommandRouter::Success(Data);
 }
 
+/** get_subgraph link expansion: none, the downstream exec chain, the pure data feeders, or both. */
+struct FCortexSubgraphExpand
+{
+	bool bExec = false;
+	bool bData = false;
+	int32 MaxDepth = MAX_int32;
+
+	bool IsSet() const { return bExec || bData; }
+};
+
+/** A node in an expanded get_subgraph selection and the reason it was included. */
+struct FCortexIncludedNode
+{
+	UEdGraphNode* Node = nullptr;
+	const TCHAR* IncludedBy = TEXT("selected");
+	UEdGraphNode* Via = nullptr;
+	int32 Depth = 0;
+};
+
+bool TryParseSubgraphExpand(const TSharedPtr<FJsonObject>& Params, FCortexSubgraphExpand& OutExpand, FCortexCommandResult& OutError)
+{
+	FString Mode;
+	const bool bHasExpand = Params->TryGetStringField(TEXT("expand"), Mode);
+	if (Params->HasField(TEXT("expand")) && !bHasExpand)
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("expand must be a string: exec, data or all"));
+		return false;
+	}
+	if (bHasExpand)
+	{
+		OutExpand.bExec = Mode == TEXT("exec") || Mode == TEXT("all");
+		OutExpand.bData = Mode == TEXT("data") || Mode == TEXT("all");
+		if (!OutExpand.IsSet())
+		{
+			OutError = FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				FString::Printf(TEXT("Unknown expand '%s': use exec, data or all"), *Mode.Left(64)));
+			return false;
+		}
+	}
+
+	if (Params->HasField(TEXT("expand_depth")))
+	{
+		if (!bHasExpand)
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("expand_depth requires expand"));
+			return false;
+		}
+		// Only a JSON number that is a whole, non-negative value: no string or boolean coercion, no rounding.
+		const TSharedPtr<FJsonValue> DepthValue = Params->TryGetField(TEXT("expand_depth"));
+		const double Depth = DepthValue.IsValid() && DepthValue->Type == EJson::Number ? DepthValue->AsNumber() : -1.0;
+		if (Depth < 0.0 || Depth > static_cast<double>(MAX_int32) || FMath::Frac(Depth) != 0.0)
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("expand_depth must be a non-negative integer"));
+			return false;
+		}
+		OutExpand.MaxDepth = static_cast<int32>(Depth);
+	}
+	return true;
+}
+
+/**
+ * A K2 node without exec pins. IsNodePure alone misses data-only macro instances and collapsed graphs, which never
+ * override it; an impure node always has an exec pin.
+ */
+bool IsPureNode(const UEdGraphNode* Node)
+{
+	if (!Cast<UK2Node>(Node))
+	{
+		return false;
+	}
+	for (const UEdGraphPin* Pin : Node->Pins)
+	{
+		if (Pin && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+/** Calls Visit for each node one expansion hop from Node: downstream exec targets and pure nodes feeding its data inputs. */
+void ForEachExpansionLink(UEdGraphNode* Node, const FCortexSubgraphExpand& Expand, TFunctionRef<void(UEdGraphNode*, const TCHAR*)> Visit)
+{
+	for (UEdGraphPin* Pin : Node->Pins)
+	{
+		if (!Pin)
+		{
+			continue;
+		}
+		const bool bExecPin = Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
+		const bool bFollowExec = Expand.bExec && bExecPin && Pin->Direction == EGPD_Output;
+		const bool bFollowData = Expand.bData && !bExecPin && Pin->Direction == EGPD_Input;
+		if (!bFollowExec && !bFollowData)
+		{
+			continue;
+		}
+		for (UEdGraphPin* LinkedPin : Pin->LinkedTo)
+		{
+			UEdGraphNode* Next = LinkedPin ? LinkedPin->GetOwningNode() : nullptr;
+			if (Next && (bFollowExec || IsPureNode(Next)))
+			{
+				Visit(Next, bFollowExec ? TEXT("exec") : TEXT("data"));
+			}
+		}
+	}
+}
+
+/**
+ * Breadth-first expansion of the selection; each node keeps the shortest hop count from the selection. Returns whether
+ * a node at MaxDepth still had a link to a node left out.
+ */
+bool ExpandSelection(TArray<FCortexIncludedNode>& InOutIncluded, const FCortexSubgraphExpand& Expand)
+{
+	TSet<UEdGraphNode*> Seen;
+	for (const FCortexIncludedNode& Included : InOutIncluded)
+	{
+		Seen.Add(Included.Node);
+	}
+
+	bool bTruncated = false;
+	for (int32 Index = 0; Index < InOutIncluded.Num(); ++Index)
+	{
+		UEdGraphNode* Current = InOutIncluded[Index].Node;
+		const int32 Depth = InOutIncluded[Index].Depth;
+		ForEachExpansionLink(Current, Expand, [&](UEdGraphNode* Next, const TCHAR* Reason)
+		{
+			if (Seen.Contains(Next))
+			{
+				return;
+			}
+			if (Depth >= Expand.MaxDepth)
+			{
+				bTruncated = true;
+				return;
+			}
+			Seen.Add(Next);
+			InOutIncluded.Add(FCortexIncludedNode{ Next, Reason, Current, Depth + 1 });
+		});
+	}
+	return bTruncated;
+}
+
 bool DoesEventNameMatch(const UEdGraphNode* Node, const FString& EventName)
 {
 	const FString DisplayName = Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString();
@@ -347,6 +492,40 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required param: asset_path"));
 	}
 
+	// An unusable out_path is refused before any graph work.
+	FString OutPath;
+	FCortexResolvedFilePath ResolvedOutPath;
+	const bool bFileOutput = Params->TryGetStringField(TEXT("out_path"), OutPath);
+	if (bFileOutput)
+	{
+		FString PathErrorCode;
+		FString PathErrorMessage;
+		if (!FCortexSafeFileContract::ResolveWritePath(OutPath, ResolvedOutPath, PathErrorCode, PathErrorMessage))
+		{
+			return FCortexCommandRouter::Error(PathErrorCode, PathErrorMessage);
+		}
+	}
+
+	FCortexSubgraphExpand Expand;
+	FCortexCommandResult ExpandError;
+	if (!TryParseSubgraphExpand(Params, Expand, ExpandError))
+	{
+		return ExpandError;
+	}
+
+	// A supplied detail must name one of the two extraction modes; an unknown value is refused
+	// instead of silently falling back to the most expensive one.
+	FString Detail = TEXT("full");
+	Params->TryGetStringField(TEXT("detail"), Detail);
+	if (!Detail.Equals(TEXT("full"), ESearchCase::IgnoreCase)
+		&& !Detail.Equals(TEXT("summary"), ESearchCase::IgnoreCase))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			FString::Printf(TEXT("Invalid detail '%s'; expected 'summary' or 'full'"), *Detail));
+	}
+	const bool bSummary = Detail.Equals(TEXT("summary"), ESearchCase::IgnoreCase);
+
 	FCortexCommandResult LoadError;
 	UBlueprint* Blueprint = FCortexGraphNodeOps::LoadBlueprint(AssetPath, LoadError);
 	if (!Blueprint)
@@ -377,10 +556,44 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 		Params->TryGetStringField(TEXT("subgraph_path"), SubgraphPath);
 	}
 
-	bool bIncludeEdges = false;
+	// A summary is the lean topology: no pin arrays, and the edges that carry the links.
+	bool bIncludeEdges = bSummary;
 	Params->TryGetBoolField(TEXT("include_edges"), bIncludeEdges);
 	bool bCompact = true;
 	Params->TryGetBoolField(TEXT("compact"), bCompact);
+
+	// The complete response is returned inline, or written to out_path with a summary reply.
+	// edge_count is reported only when the written response carries an edges array.
+	auto Finish = [&](const TSharedRef<FJsonObject>& Full, const int32 NodeCount, const TOptional<int32> EdgeCount) -> FCortexCommandResult
+	{
+		if (!bFileOutput)
+		{
+			return FCortexCommandRouter::Success(Full);
+		}
+		const FCortexJsonFileWriteResult WriteResult = FCortexSafeFileContract::WriteJsonReportAtomic(ResolvedOutPath, Full);
+		if (!WriteResult.bWritten)
+		{
+			return FCortexCommandRouter::Error(
+				WriteResult.ErrorCode.IsEmpty() ? CortexErrorCodes::SaveFailed : WriteResult.ErrorCode,
+				WriteResult.ErrorMessage);
+		}
+		TSharedPtr<FJsonObject> Summary = MakeShared<FJsonObject>();
+		Summary->SetStringField(TEXT("asset_path"), AssetPath);
+		Summary->SetStringField(TEXT("graph_name"), Graph->GetName());
+		Summary->SetStringField(TEXT("out_path"), ResolvedOutPath.AbsolutePath);
+		Summary->SetNumberField(TEXT("node_count"), NodeCount);
+		if (EdgeCount.IsSet())
+		{
+			Summary->SetNumberField(TEXT("edge_count"), EdgeCount.GetValue());
+		}
+		bool bTruncated = false;
+		if (Full->TryGetBoolField(TEXT("expand_truncated"), bTruncated))
+		{
+			Summary->SetBoolField(TEXT("expand_truncated"), bTruncated);
+		}
+		Summary->SetNumberField(TEXT("bytes"), static_cast<double>(WriteResult.BytesWritten));
+		return FCortexCommandRouter::Success(Summary);
+	};
 
 	TSet<FString> RequestedNodeIds;
 	FString SingleNodeId;
@@ -402,24 +615,21 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 		RequestedNodeIds.Add(SingleNodeId);
 	}
 
-	TArray<TSharedPtr<FJsonValue>> NodesArray;
-	TArray<TSharedPtr<FJsonValue>> EdgesArray;
-	TSet<FString> IncludedNodeIds;
-
-	for (UEdGraphNode* Node : Graph->Nodes)
+	if (Expand.IsSet() && RequestedNodeIds.Num() == 0)
 	{
-		if (!Node || (RequestedNodeIds.Num() > 0 && !RequestedNodeIds.Contains(Node->GetName())))
-		{
-			continue;
-		}
-
-		IncludedNodeIds.Add(Node->GetName());
-		TSharedRef<FJsonObject> NodeJson = FCortexGraphNodeOps::SerializeNode(Node, true, bCompact);
-		AddTraceResponseMetadata(NodeJson, Graph->GetName(), SubgraphPath);
-		NodesArray.Add(MakeShared<FJsonValueObject>(NodeJson));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("expand needs a selection: pass node_id or node_ids"));
 	}
 
-	if (RequestedNodeIds.Num() > 0 && IncludedNodeIds.Num() != RequestedNodeIds.Num())
+	TArray<FCortexIncludedNode> Included;
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		if (Node && (RequestedNodeIds.Num() == 0 || RequestedNodeIds.Contains(Node->GetName())))
+		{
+			Included.Add(FCortexIncludedNode{ Node });
+		}
+	}
+
+	if (RequestedNodeIds.Num() > 0 && Included.Num() != RequestedNodeIds.Num())
 	{
 		return FCortexCommandRouter::Error(
 			CortexErrorCodes::NodeNotFound,
@@ -427,7 +637,29 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 		);
 	}
 
-	if (bHasSingleNodeId && NodesArray.Num() == 1)
+	const bool bExpandTruncated = Expand.IsSet() && ExpandSelection(Included, Expand);
+
+	TArray<TSharedPtr<FJsonValue>> NodesArray;
+	TArray<TSharedPtr<FJsonValue>> EdgesArray;
+	TSet<FString> IncludedNodeIds;
+	for (const FCortexIncludedNode& Entry : Included)
+	{
+		IncludedNodeIds.Add(Entry.Node->GetName());
+		TSharedRef<FJsonObject> NodeJson = FCortexGraphNodeOps::SerializeNode(Entry.Node, !bSummary, bCompact);
+		AddTraceResponseMetadata(NodeJson, Graph->GetName(), SubgraphPath);
+		if (Expand.IsSet())
+		{
+			NodeJson->SetStringField(TEXT("included_by"), Entry.IncludedBy);
+			if (Entry.Via)
+			{
+				NodeJson->SetStringField(TEXT("via_node"), Entry.Via->GetName());
+			}
+			NodeJson->SetNumberField(TEXT("depth"), Entry.Depth);
+		}
+		NodesArray.Add(MakeShared<FJsonValueObject>(NodeJson));
+	}
+
+	if (bHasSingleNodeId && !Expand.IsSet() && NodesArray.Num() == 1)
 	{
 		const TSharedPtr<FJsonObject>* SingleNode = nullptr;
 		if (NodesArray[0].IsValid() && NodesArray[0]->TryGetObject(SingleNode) && SingleNode)
@@ -437,7 +669,7 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 				(*SingleNode)->SetStringField(TEXT("graph_guid"), Graph->GraphGuid.ToString());
 				(*SingleNode)->SetStringField(TEXT("graph_kind"), Target.Kind);
 			}
-			return FCortexCommandRouter::Success(*SingleNode);
+			return Finish(SingleNode->ToSharedRef(), 1, TOptional<int32>());
 		}
 	}
 
@@ -474,6 +706,7 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("asset_path"), AssetPath);
+	Data->SetStringField(TEXT("detail"), bSummary ? TEXT("summary") : TEXT("full"));
 	Data->SetStringField(TEXT("graph_name"), Graph->GetName());
 	if (bByIdentity)
 	{
@@ -487,11 +720,15 @@ FCortexCommandResult FCortexGraphTraceOps::GetSubgraph(const TSharedPtr<FJsonObj
 	}
 	Data->SetArrayField(TEXT("nodes"), NodesArray);
 	Data->SetNumberField(TEXT("node_count"), NodesArray.Num());
+	if (Expand.IsSet())
+	{
+		Data->SetBoolField(TEXT("expand_truncated"), bExpandTruncated);
+	}
 	if (bIncludeEdges)
 	{
 		Data->SetArrayField(TEXT("edges"), EdgesArray);
 	}
-	return FCortexCommandRouter::Success(Data);
+	return Finish(Data.ToSharedRef(), NodesArray.Num(), bIncludeEdges ? TOptional<int32>(EdgesArray.Num()) : TOptional<int32>());
 }
 
 FCortexCommandResult FCortexGraphTraceOps::ListEventHandlers(const TSharedPtr<FJsonObject>& Params)

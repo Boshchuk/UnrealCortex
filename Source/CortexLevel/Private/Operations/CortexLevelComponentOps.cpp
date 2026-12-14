@@ -232,7 +232,7 @@ namespace
     FCortexBatchPreflightResult PreflightSetComponentProperty(const FCortexBatchMutationItem& Item)
     {
         FCortexCommandResult Error;
-        UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+        UWorld* World = FCortexLevelUtils::ResolveWorld(Item.Params, Error);
         if (!World)
         {
             return FCortexBatchPreflightResult::Error(Error.ErrorCode, Error.ErrorMessage, Error.ErrorDetails);
@@ -253,24 +253,21 @@ namespace
             || PropertyName.IsEmpty())
         {
             return FCortexBatchPreflightResult::Error(
-                CortexErrorCodes::InvalidValue,
+                CortexErrorCodes::InvalidField,
                 TEXT("Missing required parameter: component or property"));
         }
 
         if (!Item.Params->HasField(TEXT("value")))
         {
             return FCortexBatchPreflightResult::Error(
-                CortexErrorCodes::InvalidValue,
+                CortexErrorCodes::InvalidField,
                 TEXT("Missing required parameter: value"));
         }
 
-        UActorComponent* Component = FindComponentByName(Actor, ComponentName);
+        UActorComponent* Component = FCortexLevelUtils::ResolveComponent(Actor, ComponentName, Error);
         if (!Component)
         {
-            return FCortexBatchPreflightResult::Error(
-                CortexErrorCodes::ComponentNotFound,
-                FString::Printf(TEXT("Component not found: %s"), *ComponentName),
-                FCortexLevelUtils::CollectComponentSuggestions(Actor));
+            return FCortexBatchPreflightResult::Error(Error.ErrorCode, Error.ErrorMessage, Error.ErrorDetails);
         }
 
         FProperty* Property = Component->GetClass()->FindPropertyByName(FName(*PropertyName));
@@ -296,17 +293,17 @@ FCortexCommandResult FCortexLevelComponentOps::ListComponents(const TSharedPtr<F
 {
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorIdentifier;
     if (!Params->TryGetStringField(TEXT("actor"), ActorIdentifier) || ActorIdentifier.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -348,22 +345,22 @@ FCortexCommandResult FCortexLevelComponentOps::AddComponent(const TSharedPtr<FJs
 {
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorIdentifier;
     FString ClassName;
     if (!Params->TryGetStringField(TEXT("actor"), ActorIdentifier) || ActorIdentifier.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     if (!Params->TryGetStringField(TEXT("class"), ClassName) || ClassName.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ClassNotFound, TEXT("Missing required parameter: class"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: class"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -386,15 +383,42 @@ FCortexCommandResult FCortexLevelComponentOps::AddComponent(const TSharedPtr<FJs
 
     FString ComponentName;
     Params->TryGetStringField(TEXT("name"), ComponentName);
-    if (ComponentName.IsEmpty())
+    const bool bExplicitName = !ComponentName.IsEmpty();
+    FName NewName = bExplicitName
+        ? FName(*ComponentName)
+        : FName(*FString::Printf(TEXT("%s_Cortex"), *ComponentClass->GetName()));
+
+    // NewObject over an existing name of another class is fatal, and over the same class it re-initialises that
+    // object in place. A removed component keeps its name until garbage collection; the same class may reuse it.
+    if (UObject* Occupant = StaticFindObjectFast(nullptr, Actor, NewName))
     {
-        ComponentName = FString::Printf(TEXT("%s_Cortex"), *ComponentClass->GetName());
+        const bool bReusableRemoved = !IsValid(Occupant) && Occupant->GetClass() == ComponentClass;
+        if (!bExplicitName)
+        {
+            NewName = MakeUniqueObjectName(Actor, ComponentClass, NewName);
+        }
+        else if (!bReusableRemoved)
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::NameCollision,
+                FString::Printf(TEXT("Name '%s' is already used in actor '%s' by a %s%s"),
+                    *ComponentName, *Actor->GetActorLabel(), *Occupant->GetClass()->GetName(),
+                    IsValid(Occupant) ? TEXT("") : TEXT(" removed and pending garbage collection")),
+                FCortexLevelUtils::CollectComponentSuggestions(Actor)
+            );
+        }
     }
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Add Component")));
+    FCortexLevelPIETransactionScope PIEScope(World);
+
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Add Component")),
+        FCortexLevelUtils::ShouldTransact(World));
     Actor->Modify();
 
-    UActorComponent* NewComponent = NewObject<UActorComponent>(Actor, ComponentClass, FName(*ComponentName), RF_Transactional);
+    const EObjectFlags NewComponentFlags =
+        FCortexLevelUtils::ShouldTransact(World) ? RF_Transactional : RF_NoFlags;
+    UActorComponent* NewComponent = NewObject<UActorComponent>(Actor, ComponentClass, NewName, NewComponentFlags);
     if (!NewComponent)
     {
         return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation, TEXT("Failed to allocate component"));
@@ -422,22 +446,22 @@ FCortexCommandResult FCortexLevelComponentOps::RemoveComponent(const TSharedPtr<
 {
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorIdentifier;
     FString ComponentName;
     if (!Params->TryGetStringField(TEXT("actor"), ActorIdentifier) || ActorIdentifier.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     if (!Params->TryGetStringField(TEXT("component"), ComponentName) || ComponentName.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ComponentNotFound, TEXT("Missing required parameter: component"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: component"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -470,7 +494,11 @@ FCortexCommandResult FCortexLevelComponentOps::RemoveComponent(const TSharedPtr<
 
     const FString RemovedName = Component->GetName();
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Remove Component")));
+    FCortexLevelPIETransactionScope PIEScope(World);
+
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Remove Component")),
+        FCortexLevelUtils::ShouldTransact(World));
     Actor->Modify();
     Component->Modify();
 
@@ -487,7 +515,7 @@ FCortexCommandResult FCortexLevelComponentOps::GetComponentProperty(const TShare
 {
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorIdentifier;
@@ -495,19 +523,19 @@ FCortexCommandResult FCortexLevelComponentOps::GetComponentProperty(const TShare
     FString PropertyName;
     if (!Params->TryGetStringField(TEXT("actor"), ActorIdentifier) || ActorIdentifier.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     if (!Params->TryGetStringField(TEXT("component"), ComponentName) || ComponentName.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ComponentNotFound, TEXT("Missing required parameter: component"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: component"));
     }
     if (!Params->TryGetStringField(TEXT("property"), PropertyName) || PropertyName.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::PropertyNotFound, TEXT("Missing required parameter: property"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: property"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -519,12 +547,10 @@ FCortexCommandResult FCortexLevelComponentOps::GetComponentProperty(const TShare
         return Error;
     }
 
-    UActorComponent* Component = FindComponentByName(Actor, ComponentName);
+    UActorComponent* Component = FCortexLevelUtils::ResolveComponent(Actor, ComponentName, Error);
     if (!Component)
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ComponentNotFound,
-            FString::Printf(TEXT("Component not found: %s"), *ComponentName),
-            FCortexLevelUtils::CollectComponentSuggestions(Actor));
+        return Error;
     }
 
     FProperty* Property = Component->GetClass()->FindPropertyByName(FName(*PropertyName));
@@ -554,6 +580,11 @@ FCortexCommandResult FCortexLevelComponentOps::SetComponentProperty(const TShare
         {
             return ParseError;
         }
+        FCortexCommandResult WorldError;
+        if (!FCortexLevelUtils::ApplyWorldToBatchRequest(Params, Request, WorldError))
+        {
+            return WorldError;
+        }
 
         return MakeLevelComponentBatchCommandResult(FCortexBatchMutation::Run(
             Request,
@@ -563,7 +594,7 @@ FCortexCommandResult FCortexLevelComponentOps::SetComponentProperty(const TShare
 
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorIdentifier;
@@ -571,25 +602,25 @@ FCortexCommandResult FCortexLevelComponentOps::SetComponentProperty(const TShare
     FString PropertyName;
     if (!Params->TryGetStringField(TEXT("actor"), ActorIdentifier) || ActorIdentifier.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     if (!Params->TryGetStringField(TEXT("component"), ComponentName) || ComponentName.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ComponentNotFound, TEXT("Missing required parameter: component"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: component"));
     }
     if (!Params->TryGetStringField(TEXT("property"), PropertyName) || PropertyName.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::PropertyNotFound, TEXT("Missing required parameter: property"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: property"));
     }
 
     TSharedPtr<FJsonValue> JsonValue = Params->TryGetField(TEXT("value"));
     if (!JsonValue.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing required parameter: value"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: value"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -601,12 +632,10 @@ FCortexCommandResult FCortexLevelComponentOps::SetComponentProperty(const TShare
         return Error;
     }
 
-    UActorComponent* Component = FindComponentByName(Actor, ComponentName);
+    UActorComponent* Component = FCortexLevelUtils::ResolveComponent(Actor, ComponentName, Error);
     if (!Component)
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ComponentNotFound,
-            FString::Printf(TEXT("Component not found: %s"), *ComponentName),
-            FCortexLevelUtils::CollectComponentSuggestions(Actor));
+        return Error;
     }
 
     // Check handler registry for custom write logic
@@ -620,46 +649,17 @@ FCortexCommandResult FCortexLevelComponentOps::SetComponentProperty(const TShare
             FString::Printf(TEXT("Property not found: %s"), *PropertyName));
     }
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Set Component Property")));
-    Component->Modify();
+    FCortexLevelPIETransactionScope PIEScope(World);
 
-    // PreEditChange before any write (mirrors Details Panel pattern)
-    if (Property)
-    {
-        Component->PreEditChange(Property);
-    }
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Set Component Property")),
+        FCortexLevelUtils::ShouldTransact(World));
 
     TArray<FString> Warnings;
-    bool bWriteSucceeded = false;
-    if (CustomHandler)
+    FCortexCommandResult WriteError;
+    if (!WriteComponentPropertyValue(Component, PropertyName, Property, JsonValue, Warnings, WriteError))
     {
-        bWriteSucceeded = (*CustomHandler)(Component, JsonValue, Warnings);
-    }
-    else
-    {
-        void* ValuePtr = Property->ContainerPtrToValuePtr<void>(Component);
-        bWriteSucceeded = FCortexSerializer::JsonToProperty(JsonValue, Property, ValuePtr, Component, Warnings);
-    }
-
-    // Always pair PostEditChangeProperty with PreEditChange — even if the write failed
-    // (transform hierarchy, visibility cascading, mobility re-registration, etc.)
-    if (Property)
-    {
-        FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
-        Component->PostEditChangeProperty(ChangedEvent);
-    }
-
-    if (!bWriteSucceeded)
-    {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue,
-            FString::Printf(TEXT("Failed to set property: %s"), *PropertyName));
-    }
-
-    // Belt-and-suspenders: mark render state dirty and refresh viewports
-    Component->MarkRenderStateDirty();
-    if (GEditor)
-    {
-        GEditor->RedrawAllViewports();
+        return WriteError;
     }
 
     // Build response — re-read the value after PECP (it may have been clamped/normalized)
@@ -678,6 +678,67 @@ FCortexCommandResult FCortexLevelComponentOps::SetComponentProperty(const TShare
     FCortexCommandResult Result = FCortexCommandRouter::Success(Data);
     Result.Warnings = MoveTemp(Warnings);
     return Result;
+}
+
+bool FCortexLevelComponentOps::WriteComponentPropertyValue(
+    UActorComponent* Component,
+    const FString& PropertyName,
+    FProperty* Property,
+    const TSharedPtr<FJsonValue>& JsonValue,
+    TArray<FString>& OutWarnings,
+    FCortexCommandResult& OutError)
+{
+    if (!Component)
+    {
+        OutError = FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidOperation, TEXT("Component is not available"));
+        return false;
+    }
+
+    const FPropertyWriteHandler* CustomHandler = GetWriteHandlers().Find(FName(*PropertyName));
+
+    Component->Modify();
+
+    // PreEditChange before any write (mirrors Details Panel pattern)
+    if (Property)
+    {
+        Component->PreEditChange(Property);
+    }
+
+    bool bWriteSucceeded = false;
+    if (CustomHandler)
+    {
+        bWriteSucceeded = (*CustomHandler)(Component, JsonValue, OutWarnings);
+    }
+    else if (Property)
+    {
+        void* ValuePtr = Property->ContainerPtrToValuePtr<void>(Component);
+        bWriteSucceeded = FCortexSerializer::JsonToProperty(JsonValue, Property, ValuePtr, Component, OutWarnings);
+    }
+
+    // Always pair PostEditChangeProperty with PreEditChange — even if the write failed
+    // (transform hierarchy, visibility cascading, mobility re-registration, etc.)
+    if (Property)
+    {
+        FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
+        Component->PostEditChangeProperty(ChangedEvent);
+    }
+
+    if (!bWriteSucceeded)
+    {
+        OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue,
+            FString::Printf(TEXT("Failed to set property: %s"), *PropertyName));
+        return false;
+    }
+
+    // Belt-and-suspenders: mark render state dirty and refresh viewports
+    Component->MarkRenderStateDirty();
+    if (GEditor)
+    {
+        GEditor->RedrawAllViewports();
+    }
+
+    return true;
 }
 
 const TMap<FName, FCortexLevelComponentOps::FPropertyWriteHandler>& FCortexLevelComponentOps::GetWriteHandlers()

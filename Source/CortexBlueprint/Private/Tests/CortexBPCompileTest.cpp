@@ -7,6 +7,7 @@
 #include "Containers/Ticker.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/Blueprint.h"
+#include "Engine/World.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "EdGraph/EdGraph.h"
 #include "K2Node_CallFunction.h"
@@ -17,6 +18,13 @@
 #include "UObject/UObjectIterator.h"
 #include "Editor.h"
 #include "Editor/Transactor.h"
+#include "BlueprintEditorSettings.h"
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+#include "UObject/ObjectSaveContext.h"
+#include "UObject/SavePackage.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FCortexBPCompileTest,
@@ -28,7 +36,13 @@ bool FCortexBPCompileTest::RunTest(const FString& Parameters)
 {
 	FCortexBPCommandHandler Handler;
 
-	// Test: compile pre-built BP_SimpleActor (already clean, should succeed)
+	// Test: compile pre-built BP_SimpleActor (already clean, should succeed).
+	// Cortex.Blueprint.ContentSetup creates it but sorts after this test, so a host without it skips this block.
+	if (!FPackageName::DoesPackageExist(TEXT("/Game/Blueprints/BP_SimpleActor")))
+	{
+		AddInfo(TEXT("BP_SimpleActor not available in this project (run Cortex.Blueprint.ContentSetup) - skipping the pre-built compile block"));
+	}
+	else
 	{
 		TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
 		Params->SetStringField(TEXT("asset_path"),
@@ -36,26 +50,31 @@ bool FCortexBPCompileTest::RunTest(const FString& Parameters)
 
 		FCortexCommandResult Result = Handler.Execute(TEXT("compile"), Params);
 		TestTrue(TEXT("compile should succeed"), Result.bSuccess);
-		TestTrue(TEXT("data should exist"), Result.Data.IsValid());
+		if (TestTrue(TEXT("data should exist"), Result.Data.IsValid()))
+		{
+			FString CompileStatus;
+			double ErrorCount = -1;
+			double WarningCount = -1;
+			const TArray<TSharedPtr<FJsonValue>>* Diagnostics = nullptr;
 
-		FString CompileStatus;
-		double ErrorCount = -1;
-		double WarningCount = -1;
-		const TArray<TSharedPtr<FJsonValue>>* Diagnostics = nullptr;
-
-		TestTrue(TEXT("compile_status exists"),
-			Result.Data->TryGetStringField(TEXT("compile_status"), CompileStatus));
-		TestEqual(TEXT("compile_status should be success"), CompileStatus, TEXT("success"));
-		TestTrue(TEXT("error_count exists"),
-			Result.Data->TryGetNumberField(TEXT("error_count"), ErrorCount));
-		TestTrue(TEXT("warning_count exists"),
-			Result.Data->TryGetNumberField(TEXT("warning_count"), WarningCount));
-		TestEqual(TEXT("error_count should be 0"), ErrorCount, 0.0);
-		TestEqual(TEXT("warning_count should be 0"), WarningCount, 0.0);
-		TestTrue(TEXT("diagnostics array exists"),
-			Result.Data->TryGetArrayField(TEXT("diagnostics"), Diagnostics));
-		TestEqual(TEXT("diagnostics should be empty"), Diagnostics ? Diagnostics->Num() : -1, 0);
+			TestTrue(TEXT("compile_status exists"),
+				Result.Data->TryGetStringField(TEXT("compile_status"), CompileStatus));
+			TestEqual(TEXT("compile_status should be success"), CompileStatus, TEXT("success"));
+			TestTrue(TEXT("error_count exists"),
+				Result.Data->TryGetNumberField(TEXT("error_count"), ErrorCount));
+			TestTrue(TEXT("warning_count exists"),
+				Result.Data->TryGetNumberField(TEXT("warning_count"), WarningCount));
+			TestEqual(TEXT("error_count should be 0"), ErrorCount, 0.0);
+			TestEqual(TEXT("warning_count should be 0"), WarningCount, 0.0);
+			TestTrue(TEXT("diagnostics array exists"),
+				Result.Data->TryGetArrayField(TEXT("diagnostics"), Diagnostics));
+			TestEqual(TEXT("diagnostics should be empty"), Diagnostics ? Diagnostics->Num() : -1, 0);
+		}
 	}
+
+	// The Level Script cases load /Game/Maps/TestMap when it is not the editor world; the editor initializes
+	// that inactive world on load and the test cleans it up below.
+	const bool bTestMapWasLoaded = FindPackage(nullptr, TEXT("/Game/Maps/TestMap")) != nullptr;
 
 	// Test: compile with missing asset_path
 	{
@@ -63,6 +82,21 @@ bool FCortexBPCompileTest::RunTest(const FString& Parameters)
 		FCortexCommandResult Result = Handler.Execute(TEXT("compile"), Params);
 		TestFalse(TEXT("compile without asset_path should fail"), Result.bSuccess);
 		TestEqual(TEXT("Error should be INVALID_FIELD"),
+			Result.ErrorCode, CortexErrorCodes::InvalidField);
+	}
+
+	// Test: items and asset_path are mutually exclusive; batch items name target
+	{
+		TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
+		Params->SetStringField(TEXT("asset_path"), TEXT("/Game/Blueprints/BP_SimpleActor"));
+		TArray<TSharedPtr<FJsonValue>> Items;
+		TSharedPtr<FJsonObject> Item = MakeShared<FJsonObject>();
+		Item->SetStringField(TEXT("target"), TEXT("/Game/Blueprints/BP_SimpleActor"));
+		Items.Add(MakeShared<FJsonValueObject>(Item));
+		Params->SetArrayField(TEXT("items"), Items);
+		const FCortexCommandResult Result = Handler.Execute(TEXT("compile"), Params);
+		TestFalse(TEXT("compile with both items and asset_path should fail"), Result.bSuccess);
+		TestEqual(TEXT("mixed modes are INVALID_FIELD"),
 			Result.ErrorCode, CortexErrorCodes::InvalidField);
 	}
 
@@ -176,6 +210,19 @@ bool FCortexBPCompileTest::RunTest(const FString& Parameters)
 			Result.ErrorCode, CortexErrorCodes::InvalidField);
 	}
 
+	// A loaded inactive world left initialized makes a later GC destroy its LandscapeSubsystem first and fire
+	// "destroyed while still initialized" (WorldSubsystem.cpp). Clean it up the way UEditorEngine::PreExit does.
+	if (!bTestMapWasLoaded)
+	{
+		UPackage* MapPackage = FindPackage(nullptr, TEXT("/Game/Maps/TestMap"));
+		UWorld* World = MapPackage ? UWorld::FindWorldInPackage(MapPackage) : nullptr;
+		if (World && World->WorldType == EWorldType::Inactive && World->IsInitialized())
+		{
+			World->ClearWorldComponents();
+			World->CleanupWorld();
+		}
+	}
+
 	return true;
 }
 
@@ -213,6 +260,10 @@ bool FCortexBPBlockedMutationDispatchTest::RunTest(const FString& Parameters)
 	const FCortexCommandResult DefaultsResult = Handler.Execute(TEXT("set_class_defaults"), DefaultsParams);
 	TestFalse(TEXT("blueprint_path alias blocks class defaults before side effects"), DefaultsResult.bSuccess);
 	TestEqual(TEXT("blueprint_path refusal is guard-specific"), DefaultsResult.ErrorCode, CortexErrorCodes::InvalidOperation);
+	bool bBlockedSaved = true;
+	TestTrue(TEXT("blocked class defaults refusal reports saved"),
+		DefaultsResult.ErrorDetails.IsValid() && DefaultsResult.ErrorDetails->TryGetBoolField(TEXT("saved"), bBlockedSaved));
+	TestFalse(TEXT("blocked class defaults refusal saved is false"), bBlockedSaved);
 	TestFalse(TEXT("blocked alias dispatch leaves package clean"), Package->IsDirty());
 	TestTrue(TEXT("relative alias read dispatch remains available"),
 		Handler.Execute(TEXT("get_info"), Params).bSuccess);
@@ -232,6 +283,69 @@ bool FCortexBPBlockedMutationDispatchTest::RunTest(const FString& Parameters)
 	}
 	Package->ClearFlags(RF_Standalone);
 	Package->MarkAsGarbage();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexBPCompileIgnoresSaveOnCompileTest,
+	"Cortex.Blueprint.CompileIgnoresSaveOnCompile",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCortexBPCompileIgnoresSaveOnCompileTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FString PackageName = TEXT("/Game/Temp/CortexBPTest_SaveOnCompile/BP_CompileSaveOnCompile_T230");
+	const FString Filename = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+	IFileManager::Get().Delete(*Filename, false, true, true);
+	UPackage* Package = CreatePackage(*PackageName);
+	UBlueprint* Blueprint = FKismetEditorUtilities::CreateBlueprint(
+		AActor::StaticClass(), Package, FName(TEXT("BP_CompileSaveOnCompile_T230")), BPTYPE_Normal,
+		UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
+	TestNotNull(TEXT("fixture Blueprint created"), Blueprint);
+	if (!Blueprint) return false;
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
+	TestTrue(TEXT("baseline fixture saved to disk"), UPackage::SavePackage(Package, Blueprint, *Filename, SaveArgs));
+	TArray<uint8> BaselineBytes;
+	FFileHelper::LoadFileToArray(BaselineBytes, *Filename);
+	TestTrue(TEXT("baseline file exists"), BaselineBytes.Num() > 0);
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	TestTrue(TEXT("fixture package is dirty before compile"), Package->IsDirty());
+
+	int32 SaveEvents = 0;
+	const FDelegateHandle SaveHandle = UPackage::PackageSavedWithContextEvent.AddLambda(
+		[&SaveEvents](const FString&, UPackage*, FObjectPostSaveContext) { ++SaveEvents; });
+	{
+		UBlueprintEditorSettings* Settings = GetMutableDefault<UBlueprintEditorSettings>();
+		TGuardValue<TEnumAsByte<ESaveOnCompile>> SaveOnCompileGuard(Settings->SaveOnCompile, SoC_Always);
+		// Unattended runs cancel the engine's save prompt; the scripted route saves like an interactive editor.
+		TGuardValue<bool> UnattendedScriptGuard(GIsRunningUnattendedScript, true);
+		TSharedPtr<FJsonObject> Params = MakeShared<FJsonObject>();
+		Params->SetStringField(TEXT("asset_path"), PackageName);
+		FCortexBPCommandHandler Handler;
+		const FCortexCommandResult Result = Handler.Execute(TEXT("compile"), Params);
+		TestTrue(FString::Printf(TEXT("compile succeeds: %s"), *Result.ErrorMessage), Result.bSuccess);
+	}
+	UPackage::PackageSavedWithContextEvent.Remove(SaveHandle);
+
+	TestEqual(TEXT("compile under Save on Compile performs zero engine save events"), SaveEvents, 0);
+	TestTrue(TEXT("compile under Save on Compile leaves the package dirty"), Package->IsDirty());
+	TArray<uint8> AfterBytes;
+	FFileHelper::LoadFileToArray(AfterBytes, *Filename);
+	TestTrue(TEXT("compile under Save on Compile keeps the file bytes identical"),
+		AfterBytes.Num() == BaselineBytes.Num()
+		&& FMemory::Memcmp(AfterBytes.GetData(), BaselineBytes.GetData(), BaselineBytes.Num()) == 0);
+
+	if (GEditor && GEditor->Trans)
+	{
+		GEditor->Trans->Reset(FText::FromString(TEXT("CortexBPCompileSaveOnCompileCleanup")));
+	}
+	Blueprint->ClearFlags(RF_Public | RF_Standalone);
+	Blueprint->MarkAsGarbage();
+	Package->ClearFlags(RF_Standalone);
+	Package->MarkAsGarbage();
+	IFileManager::Get().Delete(*Filename, false, true, true);
 	return true;
 }
 

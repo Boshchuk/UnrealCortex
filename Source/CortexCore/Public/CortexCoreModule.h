@@ -27,6 +27,10 @@ public:
 	/** Forward a disconnect callback to the TCP server. */
 	void SetClientDisconnectCallback(FCortexTcpServer::FClientDisconnectCallback Callback);
 
+	/** Names the Blueprint debugger's paused location in BLUEPRINT_BREAKPOINT_HIT refusals. CortexEditor binds it at startup and clears it at shutdown. */
+	void SetBlueprintPauseLocationProvider(FCortexTcpServer::FPauseLocationProvider Provider);
+	void ClearBlueprintPauseLocationProvider();
+
 	// Conversion UI delegates
 	FOnCortexConversionRequested& OnConversionRequested() { return ConversionRequestedDelegate; }
 
@@ -35,6 +39,12 @@ public:
 
 	// Generic domain progress delegate
 	FOnCortexDomainProgress& OnDomainProgress() { return DomainProgressDelegate; }
+
+	/** Asset reload inspection: a domain that owns dependent objects binds one factory at startup. */
+	void SetAssetReloadObserverFactory(FOnCortexCreateAssetReloadObserver Factory);
+	void ClearAssetReloadObserverFactory();
+	FOnCortexCreateAssetReloadObserver GetAssetReloadObserverFactory() const { return AssetReloadObserverFactory; }
+	TSharedPtr<FCortexAssetReloadObserver> CreateAssetReloadObserver() const;
 
 	// Status bar accessors — null-safe, game-thread-only
 	/** Returns true if the TCP server is running. */
@@ -45,6 +55,9 @@ public:
 
 	/** Returns the number of connected TCP clients, or 0 if server is not running. */
 	int32 GetClientCount() const;
+
+	/** Returns who each connected client says it is (client_hello); empty when the server is not running. */
+	TArray<FCortexClientInfo> GetClientInfos() const;
 
 	/** Returns the number of registered command domains. */
 	int32 GetDomainCount() const;
@@ -70,4 +83,5 @@ private:
 	FOnCortexAnalysisRequested AnalysisRequestedDelegate;
 	FOnCortexDomainProgress DomainProgressDelegate;
 	FOnCortexSerializationRequested SerializationHandler;
+	FOnCortexCreateAssetReloadObserver AssetReloadObserverFactory;
 };

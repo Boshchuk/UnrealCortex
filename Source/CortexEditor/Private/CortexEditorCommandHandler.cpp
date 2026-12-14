@@ -5,9 +5,12 @@
 #include "CortexEditorLogCapture.h"
 #include "Operations/CortexEditorPIEOps.h"
 #include "Operations/CortexEditorInputOps.h"
+#include "Operations/CortexEditorBlueprintDebuggerOps.h"
+#include "Operations/CortexEditorCursorOps.h"
 #include "Operations/CortexEditorTurnaroundOps.h"
 #include "Operations/CortexEditorUtilityOps.h"
 #include "Operations/CortexEditorViewportOps.h"
+#include "Operations/CortexEditorStatsOps.h"
 
 FCortexEditorCommandHandler::FCortexEditorCommandHandler()
 {
@@ -63,15 +66,19 @@ FCortexCommandResult FCortexEditorCommandHandler::Execute(
 	}
 	if (PIEState.IsValid() && Command == TEXT("inject_mouse"))
 	{
-		return FCortexEditorInputOps::InjectMouse(*PIEState, Params);
+		return FCortexEditorInputOps::InjectMouse(PIEState, Params, MoveTemp(DeferredCallback));
+	}
+	if (Command == TEXT("set_pie_cursor"))
+	{
+		return FCortexEditorCursorOps::SetPIECursor(Params);
 	}
 	if (PIEState.IsValid() && Command == TEXT("inject_input_action"))
 	{
-		return FCortexEditorInputOps::InjectInputAction(*PIEState, Params);
+		return FCortexEditorInputOps::InjectInputAction(PIEState, Params);
 	}
 	if (PIEState.IsValid() && Command == TEXT("inject_input_continuous"))
 	{
-		return FCortexEditorInputOps::InjectInputContinuous(PIEState, Params, MoveTemp(DeferredCallback));
+		return FCortexEditorInputOps::InjectInputContinuous(PIEState, Params);
 	}
 	if (PIEState.IsValid() && Command == TEXT("inject_input_sequence"))
 	{
@@ -112,11 +119,15 @@ FCortexCommandResult FCortexEditorCommandHandler::Execute(
 	}
 	if (Command == TEXT("get_viewport_info"))
 	{
-		return FCortexEditorViewportOps::GetViewportInfo();
+		return FCortexEditorViewportOps::GetViewportInfo(Params);
 	}
 	if (Command == TEXT("capture_screenshot"))
 	{
 		return FCortexEditorViewportOps::CaptureScreenshot(Params);
+	}
+	if (Command == TEXT("capture_editor_panel"))
+	{
+		return FCortexEditorViewportOps::CaptureEditorPanel(Params);
 	}
 	if (Command == TEXT("set_viewport_camera"))
 	{
@@ -146,6 +157,22 @@ FCortexCommandResult FCortexEditorCommandHandler::Execute(
 	{
 		return FCortexEditorTurnaroundOps::WaitReady(Params, MoveTemp(DeferredCallback));
 	}
+	if (Command == TEXT("list_blueprint_breakpoints"))
+	{
+		return FCortexEditorBlueprintDebuggerOps::ListBreakpoints();
+	}
+	if (Command == TEXT("set_blueprint_breakpoints_enabled"))
+	{
+		return FCortexEditorBlueprintDebuggerOps::SetBreakpointsEnabled(Params);
+	}
+	if (Command == TEXT("resume_blueprint_debugger"))
+	{
+		return FCortexEditorBlueprintDebuggerOps::ResumeDebugger(Params);
+	}
+	if (Command == TEXT("capture_stats"))
+	{
+		return FCortexEditorStatsOps::CaptureStats(Params, MoveTemp(DeferredCallback));
+	}
 
 	return FCortexCommandRouter::Error(
 		CortexErrorCodes::UnknownCommand,
@@ -155,46 +182,65 @@ FCortexCommandResult FCortexEditorCommandHandler::Execute(
 TArray<FCortexCommandInfo> FCortexEditorCommandHandler::GetSupportedCommands() const
 {
 	return {
-		FCortexCommandInfo{ TEXT("start_pie"), TEXT("Start PIE session") }
-			.Optional(TEXT("mode"), TEXT("string"), TEXT("PIE launch mode"))
-			.Optional(TEXT("map_name"), TEXT("string"), TEXT("Optional map to open before PIE"))
-			.Optional(TEXT("spawn_player"), TEXT("boolean"), TEXT("Spawn a default player when starting PIE")),
+		FCortexCommandInfo{ TEXT("start_pie"), TEXT("Start PIE session. Refuses with COMPILE_FAILED while a loaded Blueprint has compile errors, because the engine's pre-play compile-errors prompt is modal and would stall the deferred response") }
+			.Optional(TEXT("mode"), TEXT("string"), TEXT("PIE launch mode: selected_viewport (default; plays inside the active level viewport) or new_window (plays in a separate floating window). Any other value is refused with INVALID_FIELD"))
+			.Optional(TEXT("disable_blueprint_breakpoints"), TEXT("boolean"), TEXT("Disable every enabled Blueprint breakpoint before the play session is requested (default false). Breakpoints are saved per user and restored on load, so one left by a person in an earlier session pauses the game thread of an automated run (BLUEPRINT_BREAKPOINT_HIT); the change is persisted. editor.list_blueprint_breakpoints first to record what was enabled; editor.set_blueprint_breakpoints_enabled with node_paths restores them. Not applied when the request is refused")),
 		FCortexCommandInfo{ TEXT("stop_pie"), TEXT("Stop PIE session") },
 		FCortexCommandInfo{ TEXT("pause_pie"), TEXT("Pause PIE") },
 		FCortexCommandInfo{ TEXT("resume_pie"), TEXT("Resume PIE") },
-		FCortexCommandInfo{ TEXT("get_pie_state"), TEXT("Get PIE state") },
+		FCortexCommandInfo{ TEXT("get_pie_state"), TEXT("Get PIE state, plus screen_locked, pie_window_visible, and pie_window_frontmost diagnostics") },
 		FCortexCommandInfo{ TEXT("restart_pie"), TEXT("Restart PIE session") }
-			.Optional(TEXT("mode"), TEXT("string"), TEXT("PIE launch mode")),
-		FCortexCommandInfo{ TEXT("inject_key"), TEXT("Inject keyboard input into PIE") }
+			.Optional(TEXT("mode"), TEXT("string"), TEXT("PIE launch mode: selected_viewport (default) or new_window (separate floating window). Any other value is refused with INVALID_FIELD before PIE is stopped"))
+			.Optional(TEXT("disable_blueprint_breakpoints"), TEXT("boolean"), TEXT("Disable every enabled Blueprint breakpoint before the play session is requested (default false). Breakpoints are saved per user and restored on load, so one left by a person in an earlier session pauses the game thread of an automated run (BLUEPRINT_BREAKPOINT_HIT); the change is persisted. editor.list_blueprint_breakpoints first to record what was enabled; editor.set_blueprint_breakpoints_enabled with node_paths restores them. Not applied when the request is refused")),
+		FCortexCommandInfo{ TEXT("inject_key"), TEXT("Inject keyboard input into PIE. Keys bound to a PlayWorld editor command (Escape stops PIE, F8 ejects, F10 steps) are refused unless allow_editor_shortcut is true, so an injected key cannot silently end or alter the session. Replies press_handled for press and tap, release_handled for release: whether Slate handled the dispatched event (the tap release lands later and is not reported)") }
 			.Required(TEXT("key"), TEXT("string"), TEXT("Key to inject"))
 			.Optional(TEXT("action"), TEXT("string"), TEXT("tap, press, or release"))
-			.Optional(TEXT("duration_ms"), TEXT("number"), TEXT("Press duration in milliseconds")),
-		FCortexCommandInfo{ TEXT("inject_mouse"), TEXT("Inject Slate mouse input into PIE") }
+			.Optional(TEXT("duration_ms"), TEXT("number"), TEXT("Press duration in milliseconds"))
+			.Optional(TEXT("allow_editor_shortcut"), TEXT("boolean"), TEXT("Dispatch a key whose chord is bound to a PlayWorld editor command (default false refuses it)")),
+		FCortexCommandInfo{ TEXT("inject_mouse"), TEXT("Inject Slate mouse input into PIE. click is a real sequence: a move to the point, the press, then the release on a later tick after hold_ms, so a table or list row that selects on the release of a press it captured selects like a real click; the reply waits for the release and reports press_handled and release_handled separately; a click without a deferred reply (core.batch_query runs subcommands that way) is refused with INVALID_OPERATION instead of half-running, and a click cancelled between press and release answers OperationCancelled (the pressed widget may still hold the capture). space=viewport takes x/y as PIE viewport pixels (the pixels capture_screenshot returns) and reports the resolved screen point as x/y plus the requested pixel as viewport_x/viewport_y; space=screen (default) takes Slate screen coordinates. action move places the real OS cursor and the PIE viewport's cached cursor position at the requested screen point when it lies inside the PIE viewport, then dispatches the move, so hover persists across the engine's real-cursor re-sample; the first placement per PIE session records the OS cursor and restores it after PIE if untouched. Outside the viewport, without a PIE player viewport or platform cursor, or under hidden-cursor mouse capture, the Slate move is still dispatched and cursor_moved is false. target=pie_window routes move/click/scroll inside the PIE window's Slate hierarchy even when another window covers the point. Reports handled for move and scroll, and hover_possible (bool) plus, when false, reason (screen_locked, no_pie_window, pie_window_not_visible, modal_dialog_open, mouse_captured, pie_window_not_under_cursor). Use set_pie_cursor for cursor-driven gameplay") }
 			.Required(TEXT("action"), TEXT("string"), TEXT("click, move, or scroll"))
 			.Optional(TEXT("button"), TEXT("string"), TEXT("left (default), right, or middle; used for click"))
-			.Optional(TEXT("x"), TEXT("number"), TEXT("Screen-space X coordinate; defaults to current cursor X"))
-			.Optional(TEXT("y"), TEXT("number"), TEXT("Screen-space Y coordinate; defaults to current cursor Y"))
-			.Optional(TEXT("delta"), TEXT("number"), TEXT("Scroll delta; required for scroll")),
-		FCortexCommandInfo{ TEXT("inject_input_action"), TEXT("Inject one frame of Enhanced Input into active PIE") }
-			.Required(TEXT("action_name"), TEXT("string"), TEXT("Input action asset path or loaded name"))
-			.Optional(TEXT("value"), TEXT("any"), TEXT("Number or x/y/z numeric object; action type determines axes; defaults to 1")),
+			.Optional(TEXT("x"), TEXT("number"), TEXT("Screen-space X coordinate (default: current cursor X); with space=viewport a PIE viewport pixel, 0 <= x < viewport width"))
+			.Optional(TEXT("y"), TEXT("number"), TEXT("Screen-space Y coordinate (default: current cursor Y); with space=viewport a PIE viewport pixel, 0 <= y < viewport height"))
+			.Optional(TEXT("delta"), TEXT("number"), TEXT("Scroll delta; required for scroll"))
+			.Optional(TEXT("space"), TEXT("string"), TEXT("screen (default: Slate screen coordinates) or viewport (x/y are PIE viewport pixels, the pixels capture_screenshot returns; a pixel outside the viewport is refused)"))
+			.Optional(TEXT("hold_ms"), TEXT("number"), TEXT("click only: milliseconds the press is held before the release tick, 0 to 2000 (default 50); the release always lands on a later tick, so 0 means the next tick"))
+			.Optional(TEXT("target"), TEXT("string"), TEXT("auto (default: Slate hit-testing, which a covering window can win) or pie_window (route the pointer event inside the PIE window's Slate hierarchy without moving the OS cursor; a click can focus/capture the PIE viewport as a real click does)")),
+		FCortexCommandInfo{ TEXT("set_pie_cursor"), TEXT("Place the real OS cursor, and the PIE viewport's cached cursor position, at a PIE viewport pixel so APlayerController::GetMousePosition (and deprojection from it) keeps reporting it; inject_mouse move also places the real cursor there. The override lasts until the real mouse moves. The first call of a PIE session records the OS cursor and it is restored one tick after PIE ends, only if it is still where this command put it. Replies x, y (applied pixels), viewport_size, player_mouse_position (the player controller's GetMousePosition readback, null when unavailable), hover_possible (bool), and reason when hover_possible is false (screen_locked, no_pie_window, pie_window_not_visible, modal_dialog_open, mouse_captured, pie_window_not_under_cursor). PIE_NOT_ACTIVE without a PIE player viewport; INVALID_FIELD for a position outside the viewport; INVALID_OPERATION while the viewport holds hidden-cursor mouse capture; NOT_AVAILABLE without a platform cursor") }
+			.Required(TEXT("x"), TEXT("number"), TEXT("PIE viewport pixel X, 0 <= x < viewport width; not DPI-scaled"))
+			.Required(TEXT("y"), TEXT("number"), TEXT("PIE viewport pixel Y, 0 <= y < viewport height; not DPI-scaled"))
+			.StrictParams(),
+		FCortexCommandInfo{ TEXT("inject_input_action"), TEXT("Inject Enhanced Input into active PIE. delivery=inject (default) supplies one frame of action value; delivery=mapped_keys presses one selected key currently mapped to the action (keyboard preferred), which is what CommonUI action bindings listen to (plain action injection does not drive them); mapped_keys replies press_handled, whether Slate handled the press") }
+			.Required(TEXT("action_name"), TEXT("string"), TEXT("Input action: object path (/Game/Input/IA_Jump.IA_Jump), package path (/Game/Input/IA_Jump), or the name of a loaded action"))
+			.Optional(TEXT("value"), TEXT("any"), TEXT("Number or x/y/z numeric object; action type determines axes; defaults to 1 (delivery=inject)"))
+			.Optional(TEXT("delivery"), TEXT("string"), TEXT("inject (default: one frame of Enhanced Input) or mapped_keys (press one selected key currently mapped to the action; drives CommonUI action bindings)"))
+			.Optional(TEXT("duration_ms"), TEXT("number"), TEXT("Press duration for delivery=mapped_keys in milliseconds (default 100)"))
+			.Optional(TEXT("allow_editor_shortcut"), TEXT("boolean"), TEXT("Allow a mapped key whose chord executes a PlayWorld editor command (default false refuses the delivery)")),
 		FCortexCommandInfo{ TEXT("inject_input_continuous"), TEXT("Start, update, or stop session-owned Enhanced Input in active PIE") }
-			.Required(TEXT("action_name"), TEXT("string"), TEXT("Input action asset path or loaded name"))
+			.Required(TEXT("action_name"), TEXT("string"), TEXT("Input action: object path (/Game/Input/IA_Jump.IA_Jump), package path (/Game/Input/IA_Jump), or the name of a loaded action"))
 			.Optional(TEXT("value"), TEXT("any"), TEXT("Number or x/y/z numeric object; defaults to 1; unused for stop"))
 			.Optional(TEXT("mode"), TEXT("string"), TEXT("start (default), update, or stop; update requires an owned run"))
-			.Optional(TEXT("duration_ms"), TEXT("number"), TEXT("Finite positive start duration; omitted runs until stop or session cancellation")),
+			.Optional(TEXT("duration_ms"), TEXT("number"), TEXT("Finite positive start duration; the start replies at once with injecting:true and the run stops itself after this time (a later stop reports owned:false). Omitted runs until stop or session cancellation")),
 		FCortexCommandInfo{ TEXT("inject_input_sequence"), TEXT("Execute timed input sequence") }
-			.Required(TEXT("steps"), TEXT("array"), TEXT("Timed input steps to execute"))
-			.Optional(TEXT("timeout"), TEXT("number"), TEXT("Overall timeout in seconds")),
-		FCortexCommandInfo{ TEXT("capture_screenshot"), TEXT("Redraw and capture the active viewport with explicit camera provenance") }
-			.Optional(TEXT("output_path"), TEXT("string"), TEXT("Optional screenshot output path")),
-		FCortexCommandInfo{ TEXT("get_viewport_info"), TEXT("Get viewport state") },
+			.Required(TEXT("steps"), TEXT("array"), TEXT("Timed input steps to execute")),
+		FCortexCommandInfo{ TEXT("capture_screenshot"), TEXT("Capture a viewport to PNG with explicit camera provenance. PIE source reads the PIE viewport through Slate, so UMG is included (includes_ui true); editor source redraws the active level viewport, scene only (includes_ui false)") }
+			.Optional(TEXT("output_path"), TEXT("string"), TEXT("PNG path; relative paths resolve against the project directory (default Saved/CortexScreenshots/cortex_<timestamp>.png)"))
+			.Optional(TEXT("source"), TEXT("string"), TEXT("auto (default; the PIE viewport while PIE plays, else the active level viewport; falls back to the scene-only readback, source editor, when the Slate capture is unavailable), editor (active level viewport, scene only), or pie (PIE viewport, UI included; PIE_NOT_ACTIVE without PIE or during Simulate-In-Editor; no fallback). The response reports source and includes_ui")),
+		FCortexCommandInfo{ TEXT("capture_editor_panel"), TEXT("Render an Editor panel to PNG through Slate (no OS screen-capture permission): an asset editor, its Details panel or graph, or a top-level window") }
+			.Optional(TEXT("asset_path"), TEXT("string"), TEXT("Asset whose editor is opened or focused and captured; maps are refused. Without it the active top-level window (main frame when the editor is in the background) is the root"))
+			.Optional(TEXT("panel"), TEXT("string"), TEXT("editor (default with asset_path; asset editor tab content), window (default without; whole top-level window), details (largest visible Details panel), graph (largest visible graph editor)"))
+			.Optional(TEXT("output_path"), TEXT("string"), TEXT("PNG path; relative paths resolve against the project directory (default Saved/CortexScreenshots/cortex_panel_<timestamp>.png)"))
+			.StrictParams(),
+		FCortexCommandInfo{ TEXT("get_viewport_info"), TEXT("Get viewport state for the view a caller is looking at. target auto (default) follows the running PIE session exactly like capture_screenshot source=auto, editor reads the level editor viewport, pie requires a running session (PIE_NOT_ACTIVE otherwise, including Simulate-In-Editor). The reply names source (editor or pie) and pie_active; the PIE branch reports the PIE viewport's pixel resolution, the window's client-area origin in screen space (viewport_origin, the base capture_screenshot pixels map from), the player camera location/rotation (camera_provenance player_camera_manager) and view_mode game. Also reports screen_locked, pie_window_visible, pie_window_frontmost, camera_available and camera_provenance") }
+			.Optional(TEXT("target"), TEXT("string"), TEXT("auto (default: the PIE viewport while PIE runs, else the level editor viewport), editor, or pie")),
 		FCortexCommandInfo{ TEXT("set_viewport_camera"), TEXT("Position editor viewport camera; possessed PIE requires explicit transient override") }
 			.Required(TEXT("location"), TEXT("object"), TEXT("Camera location with numeric x/y/z"))
 			.Optional(TEXT("rotation"), TEXT("object"), TEXT("Camera rotation with numeric pitch/yaw/roll"))
 			.Optional(TEXT("allow_during_pie"), TEXT("boolean"), TEXT("Allow transient editor-client change during possessed PIE; does not control game camera")),
 		FCortexCommandInfo{ TEXT("focus_actor"), TEXT("Frame actor in viewport") }
-			.Required(TEXT("actor_path"), TEXT("string"), TEXT("Actor path to frame (alias: actor_name, actor)")),
+			.Required(TEXT("actor_path"), TEXT("string"), TEXT("Actor path to frame (alias: actor_name, actor)"))
+			.Optional(TEXT("actor_name"), TEXT("string"), TEXT("Alias of actor_path, used when actor_path is absent or empty"))
+			.Optional(TEXT("actor"), TEXT("string"), TEXT("Alias of actor_path, used when actor_path and actor_name are absent or empty")),
 		FCortexCommandInfo{ TEXT("focus_node"), TEXT("Open Blueprint editor and focus a specific graph node; graph_guid selects the graph when several graphs share a name (graph_guid is published by graph.list_graphs)") }
 			.Required(TEXT("asset_path"), TEXT("string"), TEXT("Blueprint asset path"))
 			.Required(TEXT("node_id"), TEXT("string"), TEXT("Graph node identifier"))
@@ -202,7 +248,7 @@ TArray<FCortexCommandInfo> FCortexEditorCommandHandler::GetSupportedCommands() c
 			.Optional(TEXT("graph_guid"), TEXT("string"), TEXT("Optional GraphGuid of the graph holding the node, any graph of the Blueprint including nested graphs; GRAPH_NOT_FOUND when unknown, INVALID_FIELD when malformed or shared by several graphs")),
 		FCortexCommandInfo{ TEXT("set_viewport_mode"), TEXT("Change view mode") }
 			.Required(TEXT("mode"), TEXT("string"), TEXT("Viewport mode name")),
-		FCortexCommandInfo{ TEXT("execute_console_command"), TEXT("Run console command in PIE") }
+		FCortexCommandInfo{ TEXT("execute_console_command"), TEXT("Run a console command in the PIE world while PIE is active, else in the editor world (EDITOR_NOT_READY only when neither exists). Dispatch order: world Exec, console manager, engine Exec (handles stat). The response reports world (pie or editor) and route (world_exec, console, engine_exec)") }
 			.Required(TEXT("command"), TEXT("string"), TEXT("Console command to execute")),
 		FCortexCommandInfo{ TEXT("get_cvar"), TEXT("Get an editor console variable") }
 			.Required(TEXT("name"), TEXT("string"), TEXT("Console variable name")),
@@ -219,20 +265,38 @@ TArray<FCortexCommandInfo> FCortexEditorCommandHandler::GetSupportedCommands() c
 			.Optional(TEXT("until_cursor"), TEXT("number"), TEXT("Inclusive end-of-window cursor pinning the window"))
 			.Optional(TEXT("limit"), TEXT("number"), TEXT("Maximum retained entries, 1..2000; omitted uses 200"))
 			.Optional(TEXT("count_only"), TEXT("boolean"), TEXT("Return window metadata and matched_count without entry rows"))
-			.Optional(TEXT("category"), TEXT("string"), TEXT("Optional log category filter")),
+			.Optional(TEXT("category"), TEXT("string"), TEXT("Optional log category filter"))
+			.Optional(TEXT("contains"), TEXT("string"), TEXT("Case-insensitive substring match on the log message; combines with category and severity")),
 		FCortexCommandInfo{ TEXT("set_time_dilation"), TEXT("Set game time scale") }
 			.Required(TEXT("factor"), TEXT("number"), TEXT("Global time dilation factor")),
 		FCortexCommandInfo{ TEXT("get_editor_state"), TEXT("Get general editor state") },
+		FCortexCommandInfo{ TEXT("list_blueprint_breakpoints"), TEXT("Read-only pre-flight: every persisted Blueprint breakpoint (loaded or not) with blueprint_path, node_path, graph_name, node_name, enabled and loaded (node_title/node_class/node_guid when the node is loaded), count and enabled_count, break_on_exceptions, and paused/paused_at while the game thread is stopped in the Blueprint debugger. Breakpoints are saved per user and restored on load, so one left in an earlier session stops an automated PIE run. Answers while the debugger is paused") }
+			.SafeWhilePaused(),
+		FCortexCommandInfo{ TEXT("set_blueprint_breakpoints_enabled"), TEXT("Enable or disable persisted Blueprint breakpoints, all of them or only node_paths (as reported by list_blueprint_breakpoints; an unknown path refuses the whole call). Persisted to the user's editor settings. Replies changed, changed_node_paths (pass them back with enabled true to restore exactly what was disabled), count and enabled_count. Answers while the debugger is paused") }
+			.Required(TEXT("enabled"), TEXT("boolean"), TEXT("true to enable, false to disable"))
+			.Optional(TEXT("node_paths"), TEXT("array"), TEXT("Only these breakpoints (node_path values from list_blueprint_breakpoints); default all"))
+			.StrictParams()
+			.SafeWhilePaused(),
+		FCortexCommandInfo{ TEXT("resume_blueprint_debugger"), TEXT("Continue a game thread stopped in the Blueprint debugger, through the engine's own Continue action, for callers that cannot press Resume. INVALID_OPERATION when not paused. Disables every enabled breakpoint first unless disable_breakpoints is false, and replies breakpoints_disabled (node paths). Break-on-exception stops are not breakpoints and can pause again (break_on_exceptions). Answers while the debugger is paused") }
+			.Optional(TEXT("disable_breakpoints"), TEXT("boolean"), TEXT("Disable every enabled breakpoint before resuming (default true); false resumes and keeps them armed"))
+			.SafeWhilePaused(),
 		FCortexCommandInfo{ TEXT("get_world_info"), TEXT("Get PIE world metadata") },
 		FCortexCommandInfo{ TEXT("run_python"), TEXT("Run trusted editor Python as a high-trust escape hatch; prefer structured Cortex commands; can mutate assets/files") }
 			.Required(TEXT("code"), TEXT("string"), TEXT("Python code to execute inside the local editor process"))
 			.Optional(TEXT("run_next_tick"), TEXT("boolean"), TEXT("Run on the next core ticker tick; requires deferred callback")),
 		FCortexCommandInfo{ TEXT("live_coding_compile"), TEXT("Trigger a Live Coding patch and answer when it completes (success, no_changes, failure, cancelled, in_progress); NOT_AVAILABLE when the build has no Live Coding or it is not started for this session (it is never started by this command). The patch build blocks the editor until it finishes, so the MCP/transport timeout must cover the compile time (the server allows up to 1800 s). New reflected types (UCLASS/USTRUCT/UPROPERTY changes) need a full editor build instead")}
 			.StrictParams(),
-		FCortexCommandInfo{ TEXT("wait_ready"), TEXT("Answer once the editor is usable: GEditor valid, Asset Registry finished loading, no asset (shader, texture, mesh) compilation pending; TIMEOUT otherwise. Blueprint compiles run synchronously on the game thread and are never pending between ticks, so they are not a condition. Then opens every reopen_assets path in its asset editor and reports opened and failed (maps are refused, never opened). The transport waits timeout plus a short grace. Never restarts the editor") }
+		FCortexCommandInfo{ TEXT("wait_ready"), TEXT("Answer once the editor is usable: GEditor valid, Asset Registry finished loading, no asset (shader, texture, mesh) compilation pending; TIMEOUT otherwise. Blueprint compiles run synchronously on the game thread and are never pending between ticks, so they are not a condition. Then opens every reopen_assets path in its asset editor and reports opened and failed (maps are refused, never opened). The transport waits timeout plus a short grace. timeout_s is accepted as an alias when timeout is absent (exactly one of the two). Never restarts the editor") }
 			.Optional(TEXT("reopen_assets"), TEXT("array"), TEXT("Asset paths to open in their asset editors once the editor is ready"))
 			.Optional(TEXT("timeout"), TEXT("number"), TEXT("Seconds to wait for readiness, greater than 0 and at most 3600 (default 120)"))
+			.Optional(TEXT("timeout_s"), TEXT("number"), TEXT("Alias of timeout for callers who use the MCP wrapper's timeout_s name inside params; exactly one of timeout or timeout_s"))
 			.StrictParams(),
+		FCortexCommandInfo{ TEXT("capture_stats"), TEXT("Average the engine stats call tree over N frames and answer once when done (deferred). Per-function cost: Blueprint and native UFunction scopes appear as stats named after the function or its asset. Reply: frame_count, first_frame, last_frame, frame_time_ms {avg, max}, nodes (trees of {name, description, inclusive_ms, exclusive_ms, calls_per_frame, children}, per-frame averages; calls_per_frame is fractional) and truncated. Only one capture runs at a time (INVALID_OPERATION otherwise, also when stats are compiled out). Reaching the deadline answers TIMEOUT and releases the capture. Does not toggle stat groups or Blueprint verbose stats; PIE is not required. MCP callers pass a timeout_s of at least timeout_seconds plus a few seconds") }
+			.Optional(TEXT("frames"), TEXT("number"), TEXT("Frames to average, integer 1 to 600 (default 60)"))
+			.Optional(TEXT("filter"), TEXT("array"), TEXT("Case-insensitive substrings matched against each stat's short name and description; the reply holds the matching subtrees as roots. Without a filter the roots are the thread nodes"))
+			.Optional(TEXT("max_depth"), TEXT("number"), TEXT("Maximum tree depth per root, integer 1 to 64 (default 6); deeper nodes set truncated"))
+			.Optional(TEXT("min_ms"), TEXT("number"), TEXT("Drop nodes whose averaged inclusive time per frame is below this many milliseconds, 0 or more (default 0)"))
+			.Optional(TEXT("timeout_seconds"), TEXT("number"), TEXT("Capture deadline in seconds, 1 to 300 (default 30); also extends the transport wait. TIMEOUT when fewer than frames frames arrived by then")),
 	};
 }
 

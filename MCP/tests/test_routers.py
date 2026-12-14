@@ -1,6 +1,7 @@
 """Unit tests for consolidated domain routers."""
 
 import asyncio
+import dataclasses
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from cortex_mcp.capabilities import CORE_DOMAINS
 from cortex_mcp.tools.routers import make_router, register_router_tools, strict_router_tool
-from cortex_mcp.tcp_client import EditorConnection, UECommandError
+from cortex_mcp.tcp_client import EditorConnection, UECommandError, UEConnection
 from cortex_mcp import server
 
 
@@ -365,6 +366,28 @@ def test_core_router_batch_query_forwards_rollback_controls():
     )
 
 
+def test_core_router_batch_query_forwards_transaction_label():
+    """A batch label becomes the editor's undo entry title and must survive the facade."""
+    connection = MagicMock()
+    connection.send_command.return_value = {"success": True, "data": {"ok": True}}
+
+    router = make_router("core", connection, "core docs")
+    commands = [{"command": "object.set", "params": {}}]
+    payload = json.loads(router("batch_query", {
+        "commands": commands,
+        "label": 'Cortex: Compose Material "M_Test"',
+    }))
+
+    assert payload["ok"] is True
+    connection.send_command.assert_called_once_with(
+        "batch",
+        {
+            "commands": commands,
+            "label": 'Cortex: Compose Material "M_Test"',
+        },
+    )
+
+
 def test_core_router_batch_query_accepts_steps_alias_and_json_string():
     """steps is a first-class alias for commands, and string commands are parsed."""
     connection = MagicMock()
@@ -435,10 +458,9 @@ def test_core_router_handles_switch_editor_locally():
     ):
         payload = json.loads(router("switch_editor", {"pid": 2000}))
 
-    connection.disconnect.assert_called_once()
+    connection.retarget.assert_called_once_with(8743, 2000, "")
     connection.send_command.assert_not_called()
     assert payload["pid"] == 2000
-    assert connection.port == 8743
 
 
 def test_core_router_handles_schema_status_locally(tmp_path):
@@ -571,6 +593,30 @@ def test_core_router_prefers_live_discovered_editor_for_connected_editor():
     ]
 
 
+def test_core_router_get_status_reports_project_path_of_connected_editor():
+    """Two instances share project_name; project_path tells them apart."""
+    connection = MagicMock()
+    connection.port = 8742
+    connection._pid = 1000
+    connection.send_command.return_value = {"data": {"project_name": "CortexSandbox"}}
+    router = make_router("core", connection, "core docs")
+    editors = [
+        dataclasses.replace(
+            _editor(8742, 1000, "2026-01-01T00:00:00Z"),
+            project_path="C:/Root/CortexSandboxMirror/CortexSandbox.uproject",
+        )
+    ]
+
+    with patch("cortex_mcp.tools.routers._discover_all_editors", return_value=editors):
+        payload = json.loads(router("get_status"))
+
+    assert payload["connected_editor"] == {
+        "pid": 1000,
+        "port": 8742,
+        "project_path": "C:/Root/CortexSandboxMirror/CortexSandbox.uproject",
+    }
+
+
 def test_core_router_uses_cached_send_for_get_data_catalog():
     connection = MagicMock()
     connection.send_command_cached.return_value = {"success": True, "data": {"datatables": []}}
@@ -585,6 +631,42 @@ def test_core_router_uses_cached_send_for_get_data_catalog():
         ttl=600,
     )
     connection.send_command.assert_not_called()
+
+
+def test_core_router_uses_cached_send_for_get_operation_schema():
+    """Router descriptions tell the model to fetch core.get_operation_schema before unfamiliar
+    commands, so the response is a cached read (issue #224 item 11): identical consecutive calls
+    are one round trip, invalidated on the next write like every other cached read."""
+    connection = UEConnection(port=99999)
+    connection.connect = lambda: None
+    dispatched = []
+
+    def send_and_receive(command, params=None, timeout=None):
+        dispatched.append((command, dict(params or {})))
+        if command == "core.get_operation_schema":
+            return {"success": True, "data": {"domain": "core", "command": "get_operation_schema", "params": []}}
+        return {"success": True, "data": {"saved": True}}
+
+    connection._send_and_receive = send_and_receive
+    router = make_router("core", connection, "core docs")
+    schema_params = {"domain": "core", "command": "save_asset"}
+
+    first = json.loads(router("get_operation_schema", schema_params))
+    second = json.loads(router("get_operation_schema", schema_params))
+
+    assert first["command"] == "get_operation_schema"
+    assert second["command"] == "get_operation_schema"
+    assert [command for command, _ in dispatched] == ["core.get_operation_schema"]
+
+    # A write through the same connection drops the cached schema.
+    router("save_asset", {"asset_path": "/Game/Data/DT_TestSimple"})
+    router("get_operation_schema", schema_params)
+
+    assert [command for command, _ in dispatched] == [
+        "core.get_operation_schema",
+        "core.save_asset",
+        "core.get_operation_schema",
+    ]
 
 
 # --- agent-facing capability inventory and catalog selections (Task 8) ---
@@ -643,12 +725,9 @@ def test_core_router_names_detail_projects_command_names_only():
 
     assert payload.get("_error") is None, payload
     assert sorted(payload["domains"]) == sorted(capabilities["domains"])
-    assert _command_names(payload) == _command_names(capabilities)
-    assert all(
-        "params" not in command
-        for domain in payload["domains"].values()
-        for command in domain["commands"]
-    )
+    assert {
+        domain: body["commands"] for domain, body in payload["domains"].items()
+    } == _command_names(capabilities)
 
     # The Python-owned selector never reaches the editor: native get_capabilities has no detail
     # parameter, and the facade makes exactly one native call.
@@ -671,7 +750,7 @@ def test_core_router_capabilities_default_view_is_names_only():
     assert payload.get("_error") is None, payload
     assert sorted(payload["domains"]) == sorted(capabilities["domains"])
     assert all(
-        "params" not in command
+        isinstance(command, str)
         for domain in payload["domains"].values()
         for command in domain["commands"]
     )
@@ -708,7 +787,7 @@ def test_core_router_names_view_keeps_full_signatures_available():
     names_view = json.loads(router("get_capabilities", {"detail": "names"}))
     assert names_view.get("_error") is None, names_view
     assert all(
-        "params" not in command
+        isinstance(command, str)
         for domain in names_view["domains"].values()
         for command in domain["commands"]
     )
@@ -759,10 +838,11 @@ def test_core_router_dispatches_normal_commands_via_tcp():
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
-def test_wait_ready_non_finite_timeout_falls_back_to_default_window(bad):
+@pytest.mark.parametrize("name", ["timeout", "timeout_s"])
+def test_wait_ready_non_finite_timeout_falls_back_to_default_window(bad, name):
     from cortex_mcp.tools.routers import _dispatch_timeout
 
-    assert _dispatch_timeout("editor.wait_ready", {"timeout": bad}) == 150.0
+    assert _dispatch_timeout("editor.wait_ready", {name: bad}) == 150.0
 
 
 @pytest.mark.parametrize(
@@ -770,6 +850,7 @@ def test_wait_ready_non_finite_timeout_falls_back_to_default_window(bad):
     [
         ("wait_ready", {}, 150.0),
         ("wait_ready", {"timeout": 300}, 330.0),
+        ("wait_ready", {"timeout_s": 300}, 330.0),
         ("live_coding_compile", {}, 1830.0),
     ],
 )
@@ -837,6 +918,52 @@ def test_dispatch_timeout_is_the_long_window_for_whole_project_scans(qualified):
     from cortex_mcp.tools.routers import _dispatch_timeout
 
     assert _dispatch_timeout(qualified, {}) == 1800.0
+
+
+def test_material_get_statistics_compile_gets_the_long_window():
+    from cortex_mcp.tools.routers import _dispatch_timeout
+
+    assert _dispatch_timeout("material.get_statistics", {}) is None
+    assert _dispatch_timeout("material.get_statistics", {"compile": False}) is None
+    assert _dispatch_timeout("material.get_statistics", {"compile": "true"}) is None
+    assert _dispatch_timeout("material.get_statistics", {"compile": True}) == 1800.0
+
+
+def test_material_compile_gets_the_long_window():
+    from cortex_mcp.tools.routers import _dispatch_timeout
+
+    assert _dispatch_timeout("material.compile", {"asset_path": "/Game/M_A"}) == 1800.0
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_timeout"),
+    [
+        ({}, 90.0),
+        ({"timeout_seconds": 600}, 630.0),
+        ({"timeout_seconds": float("nan")}, 90.0),
+        ({"timeout_seconds": True}, 90.0),
+        ({"timeout_seconds": "600"}, 90.0),
+        ({"timeout_seconds": -100}, 90.0),
+    ],
+)
+def test_sample_runtime_pose_receive_window_covers_its_real_time_budget(params, expected_timeout):
+    from cortex_mcp.tools.routers import _dispatch_timeout
+
+    assert _dispatch_timeout("anim.sample_runtime_pose", params) == expected_timeout
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_timeout"),
+    [
+        ({}, 60.0),
+        ({"timeout_seconds": 300}, 330.0),
+        ({"timeout_seconds": "300"}, 60.0),
+    ],
+)
+def test_capture_stats_receive_window_covers_its_capture_deadline(params, expected_timeout):
+    from cortex_mcp.tools.routers import _dispatch_timeout
+
+    assert _dispatch_timeout("editor.capture_stats", params) == expected_timeout
 
 
 def test_blueprint_router_uses_cached_send_for_discovery_reads():
@@ -1369,3 +1496,172 @@ def test_register_router_tools_disables_structured_output_for_replay_only():
     assert mcp.tools["replay_cmd"]["options"]["structured_output"] is False
     for domain in CORE_DOMAINS:
         assert mcp.tools[f"{domain}_cmd"]["options"]["structured_output"] is None
+
+
+def _counting_connection():
+    from cortex_mcp.tcp_client import UEConnection
+
+    conn = UEConnection(port=99999)
+    conn.connect = lambda: None
+    sent = []
+    state = {"components": ["Root"]}
+
+    def send(command, params=None, timeout=None):
+        sent.append(command)
+        if command == "blueprint.add_scs_component":
+            state["components"].append(params["name"])
+        if command == "blueprint.rename_scs_component":
+            raise UECommandError(command, "COMPILE_FAILED", "compile failed after rename")
+        return {"success": True, "data": {"components": list(state["components"])}}
+
+    conn._send_and_receive = send
+    return conn, sent
+
+
+def test_cached_read_is_refetched_after_a_write_in_the_same_session():
+    from cortex_mcp.tools.routers import make_router
+
+    conn, sent = _counting_connection()
+    blueprint_cmd = make_router("blueprint", conn, "doc")
+    read_params = {"asset_path": "/Game/BP_Door"}
+
+    first = json.loads(blueprint_cmd("list_scs_components", read_params))
+    assert first["components"] == ["Root"]
+    assert json.loads(blueprint_cmd("list_scs_components", read_params)) == first
+    assert sent == ["blueprint.list_scs_components"]
+
+    blueprint_cmd("add_scs_component", {"asset_path": "/Game/BP_Door", "name": "Hinge", "class": "SceneComponent"})
+
+    after = json.loads(blueprint_cmd("list_scs_components", read_params))
+    assert after["components"] == ["Root", "Hinge"]
+    assert sent == [
+        "blueprint.list_scs_components",
+        "blueprint.add_scs_component",
+        "blueprint.list_scs_components",
+    ]
+
+
+def test_cached_read_survives_other_reads():
+    from cortex_mcp.tools.routers import make_router
+
+    conn, sent = _counting_connection()
+    blueprint_cmd = make_router("blueprint", conn, "doc")
+    read_params = {"asset_path": "/Game/BP_Door"}
+
+    blueprint_cmd("list_scs_components", read_params)
+    blueprint_cmd("get_info", {"asset_path": "/Game/BP_Door"})
+    blueprint_cmd("list_scs_components", read_params)
+
+    assert sent == ["blueprint.list_scs_components", "blueprint.get_info"]
+
+
+def test_cached_read_is_refetched_after_a_write_from_another_domain_or_a_failed_write():
+    from cortex_mcp.tools.routers import make_router
+
+    conn, sent = _counting_connection()
+    blueprint_cmd = make_router("blueprint", conn, "doc")
+    core_cmd = make_router("core", conn, "doc")
+    read_params = {"asset_path": "/Game/BP_Door"}
+
+    blueprint_cmd("list_scs_components", read_params)
+    core_cmd("delete_asset", {"asset_path": "/Game/BP_Door"})
+    blueprint_cmd("list_scs_components", read_params)
+    assert sent.count("blueprint.list_scs_components") == 2
+
+    # A write that fails may still have applied in part.
+    failed = json.loads(blueprint_cmd("rename_scs_component", {"asset_path": "/Game/BP_Door"}))
+    assert failed["_error"] == "COMPILE_FAILED"
+    blueprint_cmd("list_scs_components", read_params)
+    assert sent.count("blueprint.list_scs_components") == 3
+
+
+
+def test_cached_read_is_refetched_after_a_composite_write():
+    """Composite tools forward graph.apply_patch through connection.send_command, not the router."""
+    from cortex_mcp.tools.routers import make_router
+
+    conn, sent = _counting_connection()
+    blueprint_cmd = make_router("blueprint", conn, "doc")
+    read_params = {"asset_path": "/Game/BP_Door"}
+
+    blueprint_cmd("list_scs_components", read_params)
+    conn.send_command("graph.apply_patch", {"asset_path": "/Game/BP_Door", "ops": []})
+    blueprint_cmd("list_scs_components", read_params)
+
+    assert sent.count("blueprint.list_scs_components") == 2
+
+
+def test_cached_read_is_refetched_after_a_writable_batch_query():
+    """batch_query executes arbitrary steps, including mutations, so it cannot leave cached reads."""
+    from cortex_mcp.tools.routers import make_router
+
+    conn, sent = _counting_connection()
+    blueprint_cmd = make_router("blueprint", conn, "doc")
+    read_params = {"asset_path": "/Game/BP_Door"}
+
+    blueprint_cmd("list_scs_components", read_params)
+    conn.send_command("core.batch_query", {
+        "commands": [{"command": "blueprint.add_scs_component", "params": {"asset_path": "/Game/BP_Door"}}],
+    })
+    blueprint_cmd("list_scs_components", read_params)
+
+    assert sent.count("blueprint.list_scs_components") == 2
+
+
+@pytest.mark.parametrize("command", ["umg.get_live_widgets", "umg.snapshot_live_widgets"])
+def test_dispatch_timeout_for_wait_for_transitions(command):
+    from cortex_mcp.tools.routers import _DEFERRED_TIMEOUT_MARGIN, _dispatch_timeout
+
+    assert _dispatch_timeout(command, {}) is None
+    assert _dispatch_timeout(command, {"wait_for_transitions": False}) is None
+    assert _dispatch_timeout(command, {"wait_for_transitions": "true"}) is None
+    assert _dispatch_timeout(command, {"wait_for_transitions": True}) == 5.0 + _DEFERRED_TIMEOUT_MARGIN
+    assert _dispatch_timeout(command, {"wait_for_transitions": True, "transition_timeout": 12.0}) == 12.0 + _DEFERRED_TIMEOUT_MARGIN
+    assert _dispatch_timeout(command, {"wait_for_transitions": True, "transition_timeout": "bad"}) == 5.0 + _DEFERRED_TIMEOUT_MARGIN
+    assert _dispatch_timeout(command, {"wait_for_transitions": True, "transition_timeout": -2}) == 5.0 + _DEFERRED_TIMEOUT_MARGIN
+    assert _dispatch_timeout("umg.diff_live_widgets", {"wait_for_transitions": True}) is None
+
+
+def test_dispatch_timeout_for_record_live_widgets():
+    from cortex_mcp.tools.routers import _DEFERRED_TIMEOUT_MARGIN, _dispatch_timeout
+
+    # The answer arrives after the recording window, so the socket must outlast it (default window is 60 s).
+    assert _dispatch_timeout("umg.record_live_widgets", {"duration": 60}) == 60.0 + _DEFERRED_TIMEOUT_MARGIN
+    assert _dispatch_timeout("umg.record_live_widgets", {"duration": 2.5}) == 2.5 + _DEFERRED_TIMEOUT_MARGIN
+    # A missing or malformed duration is refused natively before any recording starts.
+    assert _dispatch_timeout("umg.record_live_widgets", {}) is None
+    assert _dispatch_timeout("umg.record_live_widgets", {"duration": "60"}) is None
+    assert _dispatch_timeout("umg.record_live_widgets", {"duration": -1}) is None
+
+
+def test_offline_discovery_exposes_issue330_commands():
+    from cortex_mcp._fallback_generated import FALLBACK_COMMANDS
+
+    qa_cmds = {cmd["name"]: cmd for cmd in FALLBACK_COMMANDS["qa"]}
+    assert "interact_widget" in qa_cmds
+    interact_params = {p["name"]: p for p in qa_cmds["interact_widget"]["params"]}
+    assert {"actor", "action", "component", "widget_name", "x", "y", "button", "scroll_delta"}.issubset(interact_params)
+    assert interact_params["actor"]["required"] is True
+    assert interact_params["action"]["required"] is True
+
+    umg_cmds = {cmd["name"]: cmd for cmd in FALLBACK_COMMANDS["umg"]}
+    for name in ("get_live_widgets", "snapshot_live_widgets"):
+        param_names = {p["name"] for p in umg_cmds[name]["params"]}
+        assert {"wait_for_transitions", "transition_timeout"}.issubset(param_names)
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_timeout"),
+    [
+        ({}, 90.0),
+        ({"wait": True}, 90.0),
+        ({"wait": False}, None),
+        ({"timeout_seconds": 300}, 330.0),
+        ({"timeout_seconds": 600}, 630.0),
+        ({"timeout_seconds": "300"}, 90.0),
+    ],
+)
+def test_niagara_compile_receive_window_covers_the_deferred_wait(params, expected_timeout):
+    from cortex_mcp.tools.routers import _dispatch_timeout
+
+    assert _dispatch_timeout("niagara.compile", params) == expected_timeout

@@ -1,14 +1,17 @@
 #include "Operations/CortexGraphPatchOps.h"
 #include "Operations/CortexGraphAuthoringContext.h"
 #include "Operations/CortexGraphImplementationOps.h"
+#include "Operations/CortexGraphPropertyAccess.h"
 #include "Operations/CortexGraphInterfaceMigration.h"
 #include "Operations/CortexGraphMigrationOps.h"
 #include "Operations/CortexGraphNodeContract.h"
 #include "Operations/CortexGraphNodeOps.h"
+#include "Operations/CortexGraphPatchPlacement.h"
 #include "Operations/CortexGraphRetargetOps.h"
 #include "Operations/CortexGraphPatchState.h"
 #include "Operations/CortexGraphPinDefaults.h"
 #include "Operations/CortexGraphSymbolResolver.h"
+#include "Animation/AnimBlueprint.h"
 #include "CortexEngineCompat.h"
 #include "IO/IoHash.h"
 #include "UObject/Class.h"
@@ -271,6 +274,10 @@ FCortexGraphPatchLocators MakePreparedLocators(const FCortexGraphPreparedPatch& 
 	Locators.NodeGuidByClientId = Prepared.NodeGuidByClientId;
 	Locators.EntryNodeGuid = Prepared.EntryNodeGuid;
 	Locators.bHasEntryNode = Prepared.bHasEntryNode;
+	Locators.ResultNodeGuid = Prepared.ResultNodeGuid;
+	Locators.bHasResultNode = Prepared.bHasResultNode;
+	Locators.ParentCallNodeGuid = Prepared.ParentCallNodeGuid;
+	Locators.bHasParentCallNode = Prepared.bHasParentCallNode;
 	return Locators;
 }
 
@@ -391,6 +398,58 @@ FString CanonicalObject(const TSharedPtr<FJsonObject>& Object)
 	FString Result;
 	AppendCanonicalObject(Object, Result);
 	return Result;
+}
+
+/**
+ * The validation hash of every apply_patch shell: the normalized edit and the live graph fingerprint,
+ * never execution policy. compile, allow_noop and save change how an edit runs, not what it is, so a
+ * preview taken under one policy authorizes the same edit under another.
+ */
+FString ComputePatchValidationHash(const TSharedPtr<FJsonObject>& Normalized, const TSharedPtr<FJsonObject>& FingerprintBefore)
+{
+	TSharedPtr<FJsonObject> IntentObject = MakeShared<FJsonObject>();
+	for (const auto& Pair : Normalized->Values)
+	{
+		const FString Key = CortexEngineCompat::JsonKeyToString(Pair.Key);
+		if (Key == TEXT("compile") || Key == TEXT("allow_noop") || Key == TEXT("save"))
+		{
+			continue;
+		}
+		IntentObject->SetField(Key, Pair.Value);
+	}
+
+	FString Intent = TEXT("graph_patch_v1|");
+	Intent += CanonicalObject(IntentObject);
+	Intent += TEXT("|fingerprint=");
+	if (FingerprintBefore.IsValid())
+	{
+		Intent += FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
+	}
+	Intent += TEXT("|engine=UE5.8|schema=K2");
+	FTCHARToUTF8 Utf8(*Intent);
+	const FIoHash Digest = FIoHash::HashBuffer(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+	return LexToString(Digest);
+}
+
+/**
+ * An apply without the preview's exact hash is stale. The refusal names the parameter and states that
+ * execution flags are outside the hash, so a retry loop is not needed to discover either fact.
+ */
+bool VerifyExpectedPatchValidationHash(const TSharedPtr<FJsonObject>& Params, const FString& ActualHash, FCortexCommandResult& OutError)
+{
+	FString ExpectedToken;
+	if (Params.IsValid())
+	{
+		Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
+	}
+	if (ExpectedToken == ActualHash)
+	{
+		return true;
+	}
+	OutError = FCortexCommandRouter::Error(
+		CortexErrorCodes::StalePrecondition,
+		TEXT("expected_validation_hash does not match the current graph patch intent: re-run the preview (dry_run=true) after any edit or graph change and pass its validation_hash; compile, allow_noop and save are execution flags and are not part of the hash"));
+	return false;
 }
 
 /**
@@ -725,11 +784,13 @@ bool ParseTarget(
 bool ParseEndpoint(const TSharedPtr<FJsonObject>& Endpoint, FString& OutIdentity, FString& OutPin, bool& OutEntry, FCortexCommandResult& OutError, const FString& Context)
 {
 	OutEntry = false;
-	if (!Endpoint.IsValid() || !HasOnlyFields(Endpoint, { TEXT("client_id"), TEXT("node_guid"), TEXT("entry"), TEXT("pin") }, OutError, Context)) return false;
+	if (!Endpoint.IsValid() || !HasOnlyFields(Endpoint, { TEXT("client_id"), TEXT("node_guid"), TEXT("entry"), TEXT("result"), TEXT("parent_call"), TEXT("pin") }, OutError, Context)) return false;
 	const bool bClient = Endpoint->HasField(TEXT("client_id"));
 	const bool bGuid = Endpoint->HasField(TEXT("node_guid"));
 	const bool bEntry = Endpoint->HasField(TEXT("entry"));
-	if (static_cast<int32>(bClient) + static_cast<int32>(bGuid) + static_cast<int32>(bEntry) != 1)
+	const bool bResult = Endpoint->HasField(TEXT("result"));
+	const bool bParentCall = Endpoint->HasField(TEXT("parent_call"));
+	if (static_cast<int32>(bClient) + static_cast<int32>(bGuid) + static_cast<int32>(bEntry) + static_cast<int32>(bResult) + static_cast<int32>(bParentCall) != 1)
 	{
 		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, FString::Printf(TEXT("%s requires exactly one endpoint identity"), *Context));
 		return false;
@@ -744,6 +805,26 @@ bool ParseEndpoint(const TSharedPtr<FJsonObject>& Endpoint, FString& OutIdentity
 		}
 		OutEntry = true;
 		OutIdentity = TEXT("entry");
+	}
+	else if (bParentCall)
+	{
+		bool ParentCallValue = false;
+		if (!Endpoint->TryGetBoolField(TEXT("parent_call"), ParentCallValue) || !ParentCallValue)
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, FString::Printf(TEXT("%s.parent_call must be true"), *Context));
+			return false;
+		}
+		OutIdentity = TEXT("parent_call");
+	}
+	else if (bResult)
+	{
+		bool ResultValue = false;
+		if (!Endpoint->TryGetBoolField(TEXT("result"), ResultValue) || !ResultValue)
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, FString::Printf(TEXT("%s.result must be true"), *Context));
+			return false;
+		}
+		OutIdentity = TEXT("result");
 	}
 	else if (bClient)
 	{
@@ -807,6 +888,8 @@ void CloneExistingGraphIntoPlanningGraph(
 		if (!ExistingNode) continue;
 		UEdGraphNode* Clone = Cast<UEdGraphNode>(StaticDuplicateObject(ExistingNode, PlanningGraph, NAME_None, RF_Transient));
 		if (!Clone) continue;
+		Clone->ClearFlags(RF_Transactional);
+		Clone->SetFlags(RF_Transient);
 		PlanningGraph->AddNode(Clone, false, false);
 		InOutPlannedNodes.Add(ExistingNode->NodeGuid.ToString(), Clone);
 		for (int32 PinIndex = 0; PinIndex < ExistingNode->Pins.Num() && PinIndex < Clone->Pins.Num(); ++PinIndex)
@@ -836,7 +919,7 @@ void CloneExistingGraphIntoPlanningGraph(
 
 bool AddNormalizedNode(const TSharedPtr<FJsonObject>& Node, TSharedPtr<FJsonObject>& OutNode, FCortexCommandResult& OutError)
 {
-	if (!HasOnlyFields(Node, { TEXT("client_id"), TEXT("node_class"), TEXT("params"), TEXT("defaults"), TEXT("position") }, OutError, TEXT("node"))) return false;
+	if (!HasOnlyFields(Node, { TEXT("client_id"), TEXT("node_class"), TEXT("params"), TEXT("defaults"), TEXT("position"), TEXT("placement") }, OutError, TEXT("node"))) return false;
 	FString ClientId;
 	FString NodeClass;
 	if (!ReadRequiredString(Node, TEXT("client_id"), ClientId, OutError) || !IsAsciiClientId(ClientId))
@@ -884,6 +967,30 @@ bool AddNormalizedNode(const TSharedPtr<FJsonObject>& Node, TSharedPtr<FJsonObje
 		}
 		if (!HasOnlyFields(*Obj, { TEXT("x"), TEXT("y") }, OutError, TEXT("node.position"))) return false;
 		OutNode->SetObjectField(TEXT("position"), *Obj);
+	}
+	if (Node->HasField(TEXT("placement")))
+	{
+		if (Node->HasField(TEXT("position")))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("node.position and node.placement are mutually exclusive"));
+			return false;
+		}
+		const TSharedPtr<FJsonObject>* Obj = nullptr;
+		if (!Node->TryGetObjectField(TEXT("placement"), Obj) || !Obj || !Obj->IsValid())
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("node.placement must be an object"));
+			return false;
+		}
+		TSharedPtr<FJsonObject> PlacementHolder = MakeShared<FJsonObject>();
+		PlacementHolder->SetObjectField(TEXT("placement"), *Obj);
+		FCortexNodePlacementRequest ParsedPlacement;
+		FCortexCommandResult PlacementError;
+		if (!FCortexGraphNodeOps::ParseNodePlacementRequest(PlacementHolder, ParsedPlacement, PlacementError))
+		{
+			OutError = PlacementError;
+			return false;
+		}
+		OutNode->SetObjectField(TEXT("placement"), *Obj);
 	}
 	return true;
 }
@@ -998,7 +1105,7 @@ bool ValidateConstructionParamShape(const FString& NodeClass, const TSharedPtr<F
 	return true;
 }
 
-bool ValidateTaggedDefaults(const TSharedPtr<FJsonObject>& Defaults, UEdGraphNode* Node, TSet<FString>& OutDefaultPins, FCortexCommandResult& OutError)
+bool ApplyPlannedTaggedDefaults(const TSharedPtr<FJsonObject>& Defaults, UEdGraphNode* Node, TSet<FString>& OutDefaultPins, FCortexCommandResult& OutError)
 {
 	if (!Defaults.IsValid()) return true;
 	for (const auto& Pair : Defaults->Values)
@@ -1023,7 +1130,7 @@ bool ValidateTaggedDefaults(const TSharedPtr<FJsonObject>& Defaults, UEdGraphNod
 			return false;
 		}
 		OutDefaultPins.Add(CanonicalPinName);
-		if (!FCortexGraphPinDefaults::Validate(Pin, Literal, OutError)) return false;
+		if (!FCortexGraphPinDefaults::ApplyDefault(Pin, Literal, OutError)) return false;
 	}
 	return true;
 }
@@ -1280,6 +1387,17 @@ FString FCortexGraphPatchOps::CanonicalPinSignature(const TSharedPtr<FJsonObject
 	return Canonical;
 }
 
+namespace
+{
+	TSharedPtr<FJsonObject> MakePatchPositionJson(const FIntPoint& Position)
+	{
+		TSharedPtr<FJsonObject> Object = MakeShared<FJsonObject>();
+		Object->SetNumberField(TEXT("x"), Position.X);
+		Object->SetNumberField(TEXT("y"), Position.Y);
+		return Object;
+	}
+}
+
 bool FCortexGraphPatchOps::Preflight(
 	UBlueprint* Blueprint,
 	const TSharedPtr<FJsonObject>& Params,
@@ -1305,7 +1423,7 @@ bool FCortexGraphPatchOps::Preflight(
 		OutError = FCortexCommandRouter::Error(CortexErrorCodes::LimitExceeded, TEXT("normalized request exceeds max_request_size_bytes=65536"));
 		return false;
 	}
-	if (!HasOnlyFields(Params, { TEXT("asset_path"), TEXT("target"), TEXT("patch_id"), TEXT("expected_fingerprint"), TEXT("nodes"), TEXT("connections"), TEXT("pin_updates"), TEXT("dry_run"), TEXT("compile"), TEXT("save"), TEXT("allow_noop"), TEXT("expected_validation_hash"), TEXT("migration") }, OutError, TEXT("patch request"))) return false;
+	if (!HasOnlyFields(Params, { TEXT("asset_path"), TEXT("target"), TEXT("patch_id"), TEXT("expected_fingerprint"), TEXT("nodes"), TEXT("connections"), TEXT("disconnect"), TEXT("pin_updates"), TEXT("dry_run"), TEXT("compile"), TEXT("save"), TEXT("allow_noop"), TEXT("expected_validation_hash"), TEXT("migration"), TEXT("layout") }, OutError, TEXT("patch request"))) return false;
 	FString AssetPath;
 	// Both spellings every Blueprint command accepts name the asset: the package path (/Game/X/BP_A) and the object path (/Game/X/BP_A.BP_A).
 	if (!ReadRequiredString(Params, TEXT("asset_path"), AssetPath, OutError)
@@ -1338,6 +1456,26 @@ bool FCortexGraphPatchOps::Preflight(
 
 	bool bDryRun = true, bCompile = true, bSave = false, bAllowNoop = false;
 	if (!ReadStrictBool(Params, TEXT("dry_run"), true, bDryRun, OutError) || !ReadStrictBool(Params, TEXT("compile"), true, bCompile, OutError) || !ReadStrictBool(Params, TEXT("save"), false, bSave, OutError) || !ReadStrictBool(Params, TEXT("allow_noop"), false, bAllowNoop, OutError)) return false;
+	bool bMakeRoom = false;
+	TSharedPtr<FJsonObject> NormalizedLayout;
+	if (Params->HasField(TEXT("layout")))
+	{
+		if (Params->HasField(TEXT("migration")))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("layout is authoring-shell only"));
+			return false;
+		}
+		const TSharedPtr<FJsonObject>* LayoutPtr = nullptr;
+		if (!Params->TryGetObjectField(TEXT("layout"), LayoutPtr) || !LayoutPtr || !LayoutPtr->IsValid())
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("layout must be an object {make_room?}"));
+			return false;
+		}
+		if (!HasOnlyFields(*LayoutPtr, { TEXT("make_room") }, OutError, TEXT("layout"))) return false;
+		if (!ReadStrictBool(*LayoutPtr, TEXT("make_room"), false, bMakeRoom, OutError)) return false;
+		NormalizedLayout = MakeShared<FJsonObject>();
+		NormalizedLayout->SetBoolField(TEXT("make_room"), bMakeRoom);
+	}
 	OutPrepared.bDryRun = bDryRun;
 	OutPrepared.bCompile = bCompile;
 	OutPrepared.bSave = bSave;
@@ -1390,7 +1528,7 @@ bool FCortexGraphPatchOps::Preflight(
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("migration must be an object"));
 			return false;
 		}
-		for (const TCHAR* AuthoringField : { TEXT("nodes"), TEXT("connections"), TEXT("pin_updates") })
+		for (const TCHAR* AuthoringField : { TEXT("nodes"), TEXT("connections"), TEXT("disconnect"), TEXT("pin_updates") })
 		{
 			if (!Params->HasField(AuthoringField)) continue;
 			const TArray<TSharedPtr<FJsonValue>>* Array = nullptr;
@@ -1490,7 +1628,7 @@ bool FCortexGraphPatchOps::Preflight(
 				TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 				Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 				Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
-				Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+				Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 				Normalized->SetArrayField(TEXT("nodes"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("connections"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("pin_updates"), TArray<TSharedPtr<FJsonValue>>());
@@ -1498,30 +1636,14 @@ bool FCortexGraphPatchOps::Preflight(
 				Normalized->SetObjectField(TEXT("migration"), OutPrepared.RetargetPlan);
 				OutPrepared.NormalizedRequest = Normalized;
 
-				FString RetargetIntent;
-				RetargetIntent += TEXT("graph_patch_v1|");
-				RetargetIntent += CanonicalObject(Normalized);
-				RetargetIntent += TEXT("|fingerprint=");
-				RetargetIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-				RetargetIntent += TEXT("|engine=UE5.8|schema=K2");
-				FTCHARToUTF8 RetargetUtf8(*RetargetIntent);
-				const FIoHash RetargetDigest = FIoHash::HashBuffer(
-					reinterpret_cast<const uint8*>(RetargetUtf8.Get()), RetargetUtf8.Length());
-				OutPrepared.ValidationHash = LexToString(RetargetDigest);
+				OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 				// Whether the request carried the reviewed sites is not part of the intent the hash binds: the preview that
 				// publishes the inventory and the apply that echoes it must agree on one hash.
 				OutPrepared.RetargetPlan->SetBoolField(TEXT("awaiting_approval"), RetargetPlan.bAwaitingApproval);
 
-				if (!bDryRun)
+				if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 				{
-					FString ExpectedToken;
-					Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-					if (ExpectedToken != OutPrepared.ValidationHash)
-					{
-						OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-							TEXT("expected_validation_hash does not match current preflight intent"));
-						return false;
-					}
+					return false;
 				}
 				return true;
 			}
@@ -1572,7 +1694,7 @@ bool FCortexGraphPatchOps::Preflight(
 				TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 				Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 				Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
-				Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+				Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 				Normalized->SetArrayField(TEXT("nodes"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("connections"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("pin_updates"), TArray<TSharedPtr<FJsonValue>>());
@@ -1580,27 +1702,11 @@ bool FCortexGraphPatchOps::Preflight(
 				Normalized->SetObjectField(TEXT("migration"), OutPrepared.InterfacePlan);
 				OutPrepared.NormalizedRequest = Normalized;
 
-				FString InterfaceIntent;
-				InterfaceIntent += TEXT("graph_patch_v1|");
-				InterfaceIntent += CanonicalObject(Normalized);
-				InterfaceIntent += TEXT("|fingerprint=");
-				InterfaceIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-				InterfaceIntent += TEXT("|engine=UE5.8|schema=K2");
-				FTCHARToUTF8 InterfaceUtf8(*InterfaceIntent);
-				const FIoHash InterfaceDigest = FIoHash::HashBuffer(
-					reinterpret_cast<const uint8*>(InterfaceUtf8.Get()), InterfaceUtf8.Length());
-				OutPrepared.ValidationHash = LexToString(InterfaceDigest);
+				OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 
-				if (!bDryRun)
+				if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 				{
-					FString ExpectedToken;
-					Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-					if (ExpectedToken != OutPrepared.ValidationHash)
-					{
-						OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-							TEXT("expected_validation_hash does not match current preflight intent"));
-						return false;
-					}
+					return false;
 				}
 				return true;
 			}
@@ -1640,7 +1746,7 @@ bool FCortexGraphPatchOps::Preflight(
 				TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 				Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 				Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
-				Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+				Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 				Normalized->SetArrayField(TEXT("nodes"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("connections"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("pin_updates"), TArray<TSharedPtr<FJsonValue>>());
@@ -1656,27 +1762,20 @@ bool FCortexGraphPatchOps::Preflight(
 				Normalized->SetObjectField(TEXT("target"), NormalizedTarget);
 				OutPrepared.NormalizedRequest = Normalized;
 
-				FString CallOutputIntent;
-				CallOutputIntent += TEXT("graph_patch_v1|");
-				CallOutputIntent += CanonicalObject(Normalized);
-				CallOutputIntent += TEXT("|fingerprint=");
-				CallOutputIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-				CallOutputIntent += TEXT("|engine=UE5.8|schema=K2");
-				FTCHARToUTF8 CallOutputUtf8(*CallOutputIntent);
-				const FIoHash CallOutputDigest = FIoHash::HashBuffer(
-					reinterpret_cast<const uint8*>(CallOutputUtf8.Get()), CallOutputUtf8.Length());
-				OutPrepared.ValidationHash = LexToString(CallOutputDigest);
+				// awaiting_approval separates the publish-only preview from the review-carrying request; it is a
+				// plan phase, not the caller's intent. Normalizing it out lets the first preview's token accept the
+				// apply that echoes exactly the published edge set (the apply still re-verifies that set natively).
+				TSharedPtr<FJsonObject> HashPlan = MakeShared<FJsonObject>();
+				HashPlan->Values = OutPrepared.RewirePlan->Values;
+				HashPlan->SetBoolField(TEXT("awaiting_approval"), false);
+				TSharedPtr<FJsonObject> HashNormalized = MakeShared<FJsonObject>();
+				HashNormalized->Values = Normalized->Values;
+				HashNormalized->SetObjectField(TEXT("migration"), HashPlan);
+				OutPrepared.ValidationHash = ComputePatchValidationHash(HashNormalized, OutPrepared.FingerprintBefore);
 
-				if (!bDryRun)
+				if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 				{
-					FString ExpectedToken;
-					Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-					if (ExpectedToken != OutPrepared.ValidationHash)
-					{
-						OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-							TEXT("expected_validation_hash does not match current preflight intent"));
-						return false;
-					}
+					return false;
 				}
 				return true;
 			}
@@ -1711,7 +1810,7 @@ bool FCortexGraphPatchOps::Preflight(
 				TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 				Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 				Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
-				Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+				Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 				Normalized->SetArrayField(TEXT("nodes"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("connections"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("pin_updates"), TArray<TSharedPtr<FJsonValue>>());
@@ -1723,27 +1822,11 @@ bool FCortexGraphPatchOps::Preflight(
 				Normalized->SetObjectField(TEXT("target"), NormalizedTarget);
 				OutPrepared.NormalizedRequest = Normalized;
 
-				FString RetirementIntent;
-				RetirementIntent += TEXT("graph_patch_v1|");
-				RetirementIntent += CanonicalObject(Normalized);
-				RetirementIntent += TEXT("|fingerprint=");
-				RetirementIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-				RetirementIntent += TEXT("|engine=UE5.8|schema=K2");
-				FTCHARToUTF8 RetirementUtf8(*RetirementIntent);
-				const FIoHash RetirementDigest = FIoHash::HashBuffer(
-					reinterpret_cast<const uint8*>(RetirementUtf8.Get()), RetirementUtf8.Length());
-				OutPrepared.ValidationHash = LexToString(RetirementDigest);
+				OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 
-				if (!bDryRun)
+				if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 				{
-					FString ExpectedToken;
-					Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-					if (ExpectedToken != OutPrepared.ValidationHash)
-					{
-						OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-							TEXT("expected_validation_hash does not match current preflight intent"));
-						return false;
-					}
+					return false;
 				}
 				return true;
 			}
@@ -1784,7 +1867,7 @@ bool FCortexGraphPatchOps::Preflight(
 				TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 				Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 				Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
-				Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+				Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 				Normalized->SetArrayField(TEXT("nodes"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("connections"), TArray<TSharedPtr<FJsonValue>>());
 				Normalized->SetArrayField(TEXT("pin_updates"), TArray<TSharedPtr<FJsonValue>>());
@@ -1800,27 +1883,11 @@ bool FCortexGraphPatchOps::Preflight(
 				Normalized->SetObjectField(TEXT("target"), NormalizedTarget);
 				OutPrepared.NormalizedRequest = Normalized;
 
-				FString PruneIntent;
-				PruneIntent += TEXT("graph_patch_v1|");
-				PruneIntent += CanonicalObject(Normalized);
-				PruneIntent += TEXT("|fingerprint=");
-				PruneIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-				PruneIntent += TEXT("|engine=UE5.8|schema=K2");
-				FTCHARToUTF8 PruneUtf8(*PruneIntent);
-				const FIoHash PruneDigest = FIoHash::HashBuffer(
-					reinterpret_cast<const uint8*>(PruneUtf8.Get()), PruneUtf8.Length());
-				OutPrepared.ValidationHash = LexToString(PruneDigest);
+				OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 
-				if (!bDryRun)
+				if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 				{
-					FString ExpectedToken;
-					Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-					if (ExpectedToken != OutPrepared.ValidationHash)
-					{
-						OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-							TEXT("expected_validation_hash does not match current preflight intent"));
-						return false;
-					}
+					return false;
 				}
 				return true;
 			}
@@ -1862,7 +1929,7 @@ bool FCortexGraphPatchOps::Preflight(
 			TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 			Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 			Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
-			Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+			Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 			Normalized->SetArrayField(TEXT("nodes"), TArray<TSharedPtr<FJsonValue>>());
 			Normalized->SetArrayField(TEXT("connections"), TArray<TSharedPtr<FJsonValue>>());
 			Normalized->SetArrayField(TEXT("pin_updates"), TArray<TSharedPtr<FJsonValue>>());
@@ -1878,27 +1945,11 @@ bool FCortexGraphPatchOps::Preflight(
 			Normalized->SetObjectField(TEXT("target"), NormalizedTarget);
 			OutPrepared.NormalizedRequest = Normalized;
 
-			FString TransferIntent;
-			TransferIntent += TEXT("graph_patch_v1|");
-			TransferIntent += CanonicalObject(Normalized);
-			TransferIntent += TEXT("|fingerprint=");
-			TransferIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-			TransferIntent += TEXT("|engine=UE5.8|schema=K2");
-			FTCHARToUTF8 TransferUtf8(*TransferIntent);
-			const FIoHash TransferDigest = FIoHash::HashBuffer(
-				reinterpret_cast<const uint8*>(TransferUtf8.Get()), TransferUtf8.Length());
-			OutPrepared.ValidationHash = LexToString(TransferDigest);
+			OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 
-			if (!bDryRun)
+			if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 			{
-				FString ExpectedToken;
-				Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-				if (ExpectedToken != OutPrepared.ValidationHash)
-				{
-					OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-						TEXT("expected_validation_hash does not match current preflight intent"));
-					return false;
-				}
+				return false;
 			}
 			return true;
 		}
@@ -1954,7 +2005,7 @@ bool FCortexGraphPatchOps::Preflight(
 		Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 		Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
 		Normalized->SetObjectField(TEXT("target"), MigrationTarget);
-		Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+		Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 		TArray<TSharedPtr<FJsonValue>> NormalizedNodes;
 		if (MigrationPlan.NormalizedNode.IsValid())
 		{
@@ -1996,27 +2047,11 @@ bool FCortexGraphPatchOps::Preflight(
 		OutPrepared.bChanged = !OutPrepared.bFullyReused;
 		OutPrepared.bReplayedWithAbsentSource = MigrationPlan.bReplayedWithAbsentSource;
 
-		FString MigrationIntent;
-		MigrationIntent += TEXT("graph_patch_v1|");
-		MigrationIntent += CanonicalObject(Normalized);
-		MigrationIntent += TEXT("|fingerprint=");
-		MigrationIntent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-		MigrationIntent += TEXT("|engine=UE5.8|schema=K2");
-		FTCHARToUTF8 MigrationUtf8(*MigrationIntent);
-		const FIoHash MigrationDigest = FIoHash::HashBuffer(
-			reinterpret_cast<const uint8*>(MigrationUtf8.Get()), MigrationUtf8.Length());
-		OutPrepared.ValidationHash = LexToString(MigrationDigest);
+		OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 
-		if (!bDryRun)
+		if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 		{
-			FString ExpectedToken;
-			Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-			if (ExpectedToken != OutPrepared.ValidationHash)
-			{
-				OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition,
-					TEXT("expected_validation_hash does not match current preflight intent"));
-				return false;
-			}
+			return false;
 		}
 		return true;
 	}
@@ -2075,21 +2110,46 @@ bool FCortexGraphPatchOps::Preflight(
 		OutError = FCortexCommandRouter::Error(CortexErrorCodes::LimitExceeded, TEXT("connections exceeds max_edges=256"));
 		return false;
 	}
+	const TArray<TSharedPtr<FJsonValue>>* Disconnects = nullptr;
+	if (Params->HasField(TEXT("disconnect")))
+	{
+		if (!Params->TryGetArrayField(TEXT("disconnect"), Disconnects) || !Disconnects)
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("disconnect must be an array"));
+			return false;
+		}
+		if (Disconnects->Num() > MaxEdges)
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::LimitExceeded, TEXT("disconnect exceeds max_edges=256"));
+			return false;
+		}
+	}
 
 	TSharedPtr<FJsonObject> Normalized = MakeShared<FJsonObject>();
 	Normalized->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
 	Normalized->SetStringField(TEXT("patch_id"), OutPrepared.PatchId);
 	Normalized->SetObjectField(TEXT("target"), Target);
-	Normalized->SetObjectField(TEXT("expected_fingerprint"), *FingerprintPtr);
+	Normalized->SetObjectField(TEXT("expected_fingerprint"), OutPrepared.FingerprintBefore);
 	TArray<TSharedPtr<FJsonValue>> NormalizedNodes;
+	TMap<FString, TSharedPtr<FJsonObject>> NormalizedNodeById;
+	TArray<FCortexPatchPlacementNode> PlacementNodes;
+	TArray<FCortexPatchPlacementEdge> PlacementConnections;
+	TArray<FCortexPatchPlacementEdge> PlacementDisconnects;
 	TSet<FString> ClientIds;
+	/** Component/delegate pairs already planned in this request, so one patch cannot double-bind. */
+	TSet<FString> PlannedBoundEventBindings;
 	/** Owner of every derived GUID in this request, used to refuse intra-request collisions. */
 	TMap<FGuid, FString> DerivedGuidOwners;
 	/** Client ids whose deterministic node does not exist yet and must therefore be created. */
 	TArray<FString> CreatedClientIds;
 	TMap<FString, UEdGraphNode*> PlannedNodes;
 	TMap<FString, TSet<FString>> DefaultPins;
-	UBlueprint* PlanningBlueprint = NewObject<UBlueprint>(GetTransientPackage(), NAME_None, RF_Transient);
+	// The planning owner has the target's Blueprint class so an anim node's planned placement (pins it adds, extensions it
+	// requests) runs exactly as on apply, against this transient owner instead of the real asset.
+	UBlueprint* PlanningBlueprint = NewObject<UBlueprint>(GetTransientPackage(),
+		Blueprint->IsA<UAnimBlueprint>() ? UAnimBlueprint::StaticClass() : UBlueprint::StaticClass(), NAME_None, RF_Transient);
+	// Guard against MarkBlueprintAsModified on this transient owner touching the real asset's GeneratedClass.
+	PlanningBlueprint->Status = BS_BeingCreated;
 	PlanningBlueprint->ParentClass = Blueprint->ParentClass;
 	PlanningBlueprint->GeneratedClass = Blueprint->GeneratedClass;
 	PlanningBlueprint->SkeletonGeneratedClass = Blueprint->SkeletonGeneratedClass;
@@ -2119,11 +2179,47 @@ bool FCortexGraphPatchOps::Preflight(
 			}
 		}
 	}
+	if (!bNeedsExistingModel && Disconnects)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *Disconnects)
+		{
+			const TSharedPtr<FJsonObject> Disconnect = Value->AsObject();
+			const TSharedPtr<FJsonObject>* Endpoint = nullptr;
+			if (Disconnect.IsValid()
+				&& ((Disconnect->TryGetObjectField(TEXT("from"), Endpoint) && Endpoint && (*Endpoint)->HasField(TEXT("node_guid")))
+					|| (Disconnect->TryGetObjectField(TEXT("to"), Endpoint) && Endpoint && (*Endpoint)->HasField(TEXT("node_guid")))))
+			{
+				bNeedsExistingModel = true;
+				break;
+			}
+		}
+	}
+	if (!bNeedsExistingModel && TargetGraph != nullptr)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *Nodes)
+		{
+			const TSharedPtr<FJsonObject> NodeObj = Value.IsValid() ? Value->AsObject() : nullptr;
+			FString NodeClassName;
+			FName Family;
+			UClass* ResolvedClass = nullptr;
+			if (NodeObj.IsValid()
+				&& NodeObj->TryGetStringField(TEXT("node_class"), NodeClassName)
+				&& FCortexGraphNodeContract::ResolveFamily(NodeClassName, Family, ResolvedClass)
+				&& ResolvedClass
+				&& ResolvedClass->IsChildOf<UK2Node_FunctionResult>())
+			{
+				bNeedsExistingModel = true;
+				break;
+			}
+		}
+	}
 	if (bNeedsExistingModel)
 	{
 		CloneExistingGraphIntoPlanningGraph(TargetGraph, PlanningGraph, PlannedNodes);
 	}
 	const bool bImplementationTarget = Target->HasField(TEXT("implementation"));
+	int32 PlannedResultCount = 0;
+	int32 PlannedParentCallCount = 0;
 	if (bImplementationTarget)
 	{
 		const TSharedPtr<FJsonObject>* SelectorPtr = nullptr;
@@ -2161,7 +2257,11 @@ bool FCortexGraphPatchOps::Preflight(
 		}
 		else
 		{
-			GetDefault<UEdGraphSchema_K2>()->CreateFunctionGraphTerminators(*PlanningGraph, ImplementationPlan.Function);
+			// Plan through the engine path the apply uses (the class overload that EnsureForPatch reaches via
+			// AddFunctionGraph(..., FunctionClass)), so a BlueprintCallable override carries its parent-call node and the
+			// links the real graph will have. The terminators derive the function from the graph's name.
+			PlanningGraph->Rename(*ImplementationPlan.Function->GetName(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional);
+			GetDefault<UEdGraphSchema_K2>()->CreateFunctionGraphTerminators(*PlanningGraph, ImplementationPlan.FunctionClass);
 			for (UEdGraphNode* Node : PlanningGraph->Nodes)
 			{
 				if (Cast<UK2Node_FunctionEntry>(Node))
@@ -2169,6 +2269,47 @@ bool FCortexGraphPatchOps::Preflight(
 					PlannedNodes.Add(TEXT("entry"), Node);
 					break;
 				}
+			}
+		}
+		// Reserved locator `result`: the function result node of a function implementation. It is
+		// addressable only when the graph has exactly one, so the locator never picks between several.
+		UEdGraphNode* PlannedResultNode = nullptr;
+		for (UEdGraphNode* Candidate : PlanningGraph->Nodes)
+		{
+			if (Cast<UK2Node_FunctionResult>(Candidate))
+			{
+				++PlannedResultCount;
+				PlannedResultNode = Candidate;
+			}
+		}
+		if (PlannedResultCount == 1)
+		{
+			PlannedNodes.Add(TEXT("result"), PlannedResultNode);
+			if (ImplementationPlan.ExistingEntryNode)
+			{
+				OutPrepared.ResultNodeGuid = PlannedResultNode->NodeGuid;
+				OutPrepared.bHasResultNode = true;
+			}
+		}
+		// Reserved locator `parent_call`: the single parent-call node of a function implementation graph (the engine inserts
+		// one for a BlueprintCallable override), addressable only when there is exactly one. Event implementations never
+		// expose it: their ubergraph page is shared with other events.
+		UEdGraphNode* PlannedParentCallNode = nullptr;
+		for (UEdGraphNode* Candidate : PlanningGraph->Nodes)
+		{
+			if (Cast<UK2Node_CallParentFunction>(Candidate))
+			{
+				++PlannedParentCallCount;
+				PlannedParentCallNode = Candidate;
+			}
+		}
+		if (!bImplementationIsEvent && PlannedParentCallCount == 1)
+		{
+			PlannedNodes.Add(TEXT("parent_call"), PlannedParentCallNode);
+			if (ImplementationPlan.ExistingEntryNode)
+			{
+				OutPrepared.ParentCallNodeGuid = PlannedParentCallNode->NodeGuid;
+				OutPrepared.bHasParentCallNode = true;
 			}
 		}
 	}
@@ -2195,6 +2336,16 @@ bool FCortexGraphPatchOps::Preflight(
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("node.client_id 'entry' is reserved"));
 			return false;
 		}
+		if (bImplementationTarget && ClientId.Equals(TEXT("result"), ESearchCase::CaseSensitive))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("node.client_id 'result' is reserved for an implementation target's function result node"));
+			return false;
+		}
+		if (bImplementationTarget && ClientId.Equals(TEXT("parent_call"), ESearchCase::CaseSensitive))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("node.client_id 'parent_call' is reserved for an implementation target's parent-call node"));
+			return false;
+		}
 		ClientIds.Add(ClientId);
 		const FString NodeClass = NormalizedNode->GetStringField(TEXT("node_class"));
 		FName Family;
@@ -2209,6 +2360,7 @@ bool FCortexGraphPatchOps::Preflight(
 		if (NormalizedNode->TryGetObjectField(TEXT("params"), ParamsPtr) && ParamsPtr && ParamsPtr->IsValid()) NodeParams = *ParamsPtr;
 		if (!ValidateConstructionParamShape(NodeClass, NodeParams, OutError)) return false;
 		if (!FCortexGraphNodeContract::Validate(NodeClass, Blueprint, NodeParams, OutError)) return false;
+		if (Family == FName("PropertyAccess") && !FCortexGraphPropertyAccess::ValidateGraph(Blueprint, TargetGraph, OutError)) return false;
 		const FGuid DerivedGuid = FCortexGraphPatchOps::DeriveNodeGuid(OutPrepared.PatchId, ClientId);
 		if (const FString* OtherClientId = DerivedGuidOwners.Find(DerivedGuid))
 		{
@@ -2219,7 +2371,7 @@ bool FCortexGraphPatchOps::Preflight(
 		}
 		DerivedGuidOwners.Add(DerivedGuid, ClientId);
 		OutPrepared.NodeGuidByClientId.Add(ClientId, DerivedGuid);
-		UEdGraphNode* PlannedNode = NewObject<UEdGraphNode>(PlanningGraph, ResolvedNodeClass, NAME_None, RF_Transient);
+		UEdGraphNode* PlannedNode = NewObject<UEdGraphNode>(PlanningGraph, FCortexGraphNodeContract::ResolveConstructionClass(ResolvedNodeClass, NodeParams), NAME_None, RF_Transient);
 		PlannedNode->NodeGuid = DerivedGuid;
 		FString ApplyError;
 		if (!FCortexGraphNodeContract::ApplyNodeConstructionParams(PlanningGraph, PlannedNode, Blueprint, NodeParams, ApplyError))
@@ -2227,19 +2379,23 @@ bool FCortexGraphPatchOps::Preflight(
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, ApplyError);
 			return false;
 		}
+		FCortexGraphNodeOps::PlaceNewAnimNode(PlannedNode);
 		if (PlannedNode->Pins.Num() == 0) PlannedNode->AllocateDefaultPins();
 		if (UK2Node_Composite* Composite = Cast<UK2Node_Composite>(PlannedNode))
 		{
 			Composite->PostPlacedNewNode();
 			Composite->AllocateDefaultPins();
 		}
-		if (!PlannedNode->IsCompatibleWithGraph(CompatibilityGraph) || !PlannedNode->CanPasteHere(CompatibilityGraph))
+		if (!PlannedNode->IsCompatibleWithGraph(CompatibilityGraph))
 		{
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
 				FString::Printf(TEXT("Node class '%s' is incompatible with the selected graph"), *NodeClass));
 			return false;
 		}
-		AddPlannedPinSignature(PlannedNode, NormalizedNode);
+		if (UK2Node_FunctionResult* ResultNode = Cast<UK2Node_FunctionResult>(PlannedNode))
+		{
+			ResultNode->PostPlacedNewNode();
+		}
 
 		// Deterministic identity reconciliation: an identity that already exists in the target graph
 		// is reused when its native state matches the canonical planned intent and refused when any
@@ -2262,6 +2418,61 @@ bool FCortexGraphPatchOps::Preflight(
 					*ClientId, *DerivedGuid.ToString(), OwningGraphs[0] ? *OwningGraphs[0]->GetName() : TEXT("<unknown>")));
 			return false;
 		}
+		if (!ExistingNode && PlannedNode->IsA<UK2Node_ComponentBoundEvent>())
+		{
+			// The engine's duplicate rule applies to a new deterministic identity; a replay of the
+			// same patch reuses its existing node entirely above this check.
+			FCortexCommandResult DuplicateError;
+			if (!FCortexGraphNodeContract::RejectDuplicateComponentBoundEvent(Blueprint, NodeParams, DuplicateError))
+			{
+				OutError = DuplicateError;
+				return false;
+			}
+
+			// Planned nodes live only in the transient PlanningGraph, so the live-graph search above
+			// cannot see a second binding inside this same request. Refuse it here: a Blueprint may
+			// hold only one event per component/delegate pair.
+			const FString PlannedBinding = FString::Printf(TEXT("%s|%s"),
+				*NodeParams->GetStringField(TEXT("component_name")),
+				*NodeParams->GetStringField(TEXT("delegate_name")));
+			if (PlannedBoundEventBindings.Contains(PlannedBinding))
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					FString::Printf(TEXT("client_id '%s' binds the same component/delegate pair as another new node in this patch (%s)"),
+						*ClientId, *PlannedBinding));
+				return false;
+			}
+			PlannedBoundEventBindings.Add(PlannedBinding);
+		}
+		if (!ExistingNode && !PlannedNode->CanPasteHere(CompatibilityGraph))
+		{
+			if (const UK2Node_Event* EventNode = Cast<UK2Node_Event>(PlannedNode);
+				EventNode != nullptr && !EventNode->IsA<UK2Node_CustomEvent>() && !EventNode->EventReference.GetMemberName().IsNone())
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					FString::Printf(
+						TEXT("Event '%s' cannot be placed in graph '%s' (it may already be overridden, hidden by the parent class, or declared by an unrelated class)"),
+						*EventNode->EventReference.GetMemberName().ToString(),
+						*CompatibilityGraph->GetName()));
+				return false;
+			}
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+				FString::Printf(TEXT("Node class '%s' is incompatible with the selected graph"), *NodeClass));
+			return false;
+		}
+
+		// Register the planned node and apply its defaults on the planning graph before capturing
+		// resolved_pins and reconciling reuse, so DeterminesOutputType / class-driven pin types
+		// reflect their final types for same-patch link validation, readback, and replay.
+		PlanningGraph->AddNode(PlannedNode, false, false);
+		TSet<FString> Pins;
+		const TSharedPtr<FJsonObject>* DefaultsPtr = nullptr;
+		if (NormalizedNode->TryGetObjectField(TEXT("defaults"), DefaultsPtr) && DefaultsPtr && DefaultsPtr->IsValid())
+		{
+			if (!ApplyPlannedTaggedDefaults(*DefaultsPtr, PlannedNode, Pins, OutError)) return false;
+		}
+		AddPlannedPinSignature(PlannedNode, NormalizedNode);
+
 		if (ExistingNode)
 		{
 			FReadbackFaultState ReuseFaults;
@@ -2279,18 +2490,41 @@ bool FCortexGraphPatchOps::Preflight(
 		{
 			CreatedClientIds.Add(ClientId);
 		}
-
-		PlanningGraph->AddNode(PlannedNode, false, false);
-		TSet<FString> Pins;
-		const TSharedPtr<FJsonObject>* DefaultsPtr = nullptr;
-		if (NormalizedNode->TryGetObjectField(TEXT("defaults"), DefaultsPtr) && DefaultsPtr && DefaultsPtr->IsValid())
-		{
-			if (!ValidateTaggedDefaults(*DefaultsPtr, PlannedNode, Pins, OutError)) return false;
-		}
 		DefaultPins.Add(ClientId, MoveTemp(Pins));
 		PlannedNodes.Add(ClientId, PlannedNode);
 		OutPrepared.PlannedNodeIds.Add(ClientId);
 		NormalizedNodes.Add(MakeShared<FJsonValueObject>(NormalizedNode));
+
+		FCortexPatchPlacementNode PlacementNode;
+		PlacementNode.ClientId = ClientId;
+		PlacementNode.PlannedNode = PlannedNode;
+		PlacementNode.bCreated = ExistingNode == nullptr;
+		if (ExistingNode)
+		{
+			PlacementNode.ReusedPosition = FIntPoint(ExistingNode->NodePosX, ExistingNode->NodePosY);
+		}
+		const TSharedPtr<FJsonObject>* PlacementPositionPtr = nullptr;
+		if (NormalizedNode->TryGetObjectField(TEXT("position"), PlacementPositionPtr)
+			&& PlacementPositionPtr && PlacementPositionPtr->IsValid())
+		{
+			PlacementNode.bHasExplicitPosition = true;
+			PlacementNode.ExplicitPosition.X = (*PlacementPositionPtr)->GetIntegerField(TEXT("x"));
+			PlacementNode.ExplicitPosition.Y = (*PlacementPositionPtr)->GetIntegerField(TEXT("y"));
+		}
+		const TSharedPtr<FJsonObject>* PlacementPtr = nullptr;
+		if (NormalizedNode->TryGetObjectField(TEXT("placement"), PlacementPtr)
+			&& PlacementPtr && PlacementPtr->IsValid())
+		{
+			PlacementNode.bHasPlacement = true;
+			TSharedPtr<FJsonObject> PlacementHolder = MakeShared<FJsonObject>();
+			PlacementHolder->SetObjectField(TEXT("placement"), *PlacementPtr);
+			if (!FCortexGraphNodeOps::ParseNodePlacementRequest(PlacementHolder, PlacementNode.Placement, OutError))
+			{
+				return false;
+			}
+		}
+		NormalizedNodeById.Add(ClientId, NormalizedNode);
+		PlacementNodes.Add(MoveTemp(PlacementNode));
 	}
 
 	// Identity-set refusals are decided by the planned node identities alone and are reported before
@@ -2361,17 +2595,127 @@ bool FCortexGraphPatchOps::Preflight(
 				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Duplicate pin_update target"));
 				return false;
 			}
+			const FString CanonicalPinName = Pin->PinName.ToString();
+			if (!FCortexGraphPinDefaults::ApplyDefault(Pin, *LiteralPtr, OutError)) return false;
+			UEdGraphPin* UpdatedPin = FindPlannedPin(PlannedNodes, NodeGuid.ToString(), CanonicalPinName, nullptr, OutError);
+			if (!UpdatedPin) return false;
 			ExistingDefaultInputs.Add(InputKey);
 			TSharedPtr<FJsonObject> NormalizedUpdate = MakeShared<FJsonObject>();
 			NormalizedUpdate->SetStringField(TEXT("node_guid"), Update->GetStringField(TEXT("node_guid")));
-			NormalizedUpdate->SetStringField(TEXT("pin"), Pin->PinName.ToString());
+			NormalizedUpdate->SetStringField(TEXT("pin"), CanonicalPinName);
 			NormalizedUpdate->SetObjectField(bDefault ? TEXT("default") : TEXT("value"), *LiteralPtr);
-			NormalizedUpdate->SetObjectField(TEXT("resolved_pin"), MakePinSignatureDescriptor(*Pin));
+			NormalizedUpdate->SetObjectField(TEXT("resolved_pin"), MakePinSignatureDescriptor(*UpdatedPin));
 			NormalizedPinUpdates.Add(MakeShared<FJsonValueObject>(NormalizedUpdate));
 		}
 	}
 	Normalized->SetArrayField(TEXT("pin_updates"), NormalizedPinUpdates);
 	Normalized->SetArrayField(TEXT("nodes"), NormalizedNodes);
+
+	// Reserved locators `result` and `parent_call`: refuses an endpoint that names one when this target has no single such node.
+	auto RefuseResultEndpoint = [&](const TSharedPtr<FJsonObject>& FromEndpoint, const TSharedPtr<FJsonObject>& ToEndpoint) -> bool
+	{
+		for (const TCHAR* Locator : { TEXT("result"), TEXT("parent_call") })
+		{
+			if (!FromEndpoint->HasField(Locator) && !ToEndpoint->HasField(Locator)) continue;
+			if (!bImplementationTarget || bImplementationHasParentCall)
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					bImplementationHasParentCall
+						? FString::Printf(TEXT("%s endpoints are not supported for explicit parent-call implementations"), Locator)
+						: FString::Printf(TEXT("%s endpoints require an implementation target"), Locator));
+				return true;
+			}
+			if (bImplementationIsEvent && FCString::Strcmp(Locator, TEXT("parent_call")) == 0)
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					TEXT("parent_call endpoints require a function implementation target: an event implementation shares its graph page with other events, whose parent calls it must not bind to"));
+				return true;
+			}
+			if (!PlannedNodes.Contains(Locator))
+			{
+				const int32 Count = FCString::Strcmp(Locator, TEXT("result")) == 0 ? PlannedResultCount : PlannedParentCallCount;
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					Count > 1
+						? FString::Printf(TEXT("the implementation graph has %d '%s' nodes; address them by node_guid"), Count, Locator)
+						: FString::Printf(TEXT("the implementation has no '%s' node; the endpoint needs a function whose graph has exactly one"), Locator));
+				return true;
+			}
+		}
+		return false;
+	};
+
+	// Links to remove run before every connection, so a default link (entry -> result) can be replaced in one apply.
+	TArray<TSharedPtr<FJsonValue>> NormalizedDisconnects;
+	if (Disconnects)
+	{
+		const bool bReplayDisconnect = CreatedClientIds.Num() == 0 && OutPrepared.ReusedClientIds.Num() > 0;
+		for (int32 Index = 0; Index < Disconnects->Num(); ++Index)
+		{
+			const TSharedPtr<FJsonObject> Disconnect = (*Disconnects)[Index]->AsObject();
+			if (!Disconnect.IsValid() || !HasOnlyFields(Disconnect, { TEXT("from"), TEXT("to") }, OutError, TEXT("disconnect"))) return false;
+			const TSharedPtr<FJsonObject>* FromPtr = nullptr;
+			const TSharedPtr<FJsonObject>* ToPtr = nullptr;
+			if (!Disconnect->TryGetObjectField(TEXT("from"), FromPtr) || !FromPtr || !FromPtr->IsValid() || !Disconnect->TryGetObjectField(TEXT("to"), ToPtr) || !ToPtr || !ToPtr->IsValid())
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("disconnect requires from and to objects"));
+				return false;
+			}
+			FString FromId, FromPinName, ToId, ToPinName;
+			bool bFromEntry = false;
+			bool bToEntry = false;
+			if (!ParseEndpoint(*FromPtr, FromId, FromPinName, bFromEntry, OutError, TEXT("disconnect.from")) || !ParseEndpoint(*ToPtr, ToId, ToPinName, bToEntry, OutError, TEXT("disconnect.to"))) return false;
+			if (FromId != FromId.TrimStartAndEnd() || ToId != ToId.TrimStartAndEnd())
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("disconnect endpoint identity cannot contain whitespace"));
+				return false;
+			}
+			if ((bFromEntry || bToEntry) && (!bImplementationTarget || bImplementationHasParentCall))
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					bImplementationHasParentCall ? TEXT("entry endpoints are not supported for explicit parent-call implementations") : TEXT("entry endpoints require an implementation target"));
+				return false;
+			}
+			if (RefuseResultEndpoint(*FromPtr, *ToPtr)) return false;
+			if ((*FromPtr)->HasField(TEXT("client_id")) && !ClientIds.Contains(FromId))
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, FString::Printf(TEXT("Forward or unknown source client_id '%s'"), *FromId));
+				return false;
+			}
+			if ((*ToPtr)->HasField(TEXT("client_id")) && !ClientIds.Contains(ToId))
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, FString::Printf(TEXT("Forward or unknown target client_id '%s'"), *ToId));
+				return false;
+			}
+			UEdGraphPin* SourcePin = FindPlannedPin(PlannedNodes, FromId, FromPinName, nullptr, OutError);
+			UEdGraphPin* TargetPin = FindPlannedPin(PlannedNodes, ToId, ToPinName, nullptr, OutError);
+			if (!SourcePin || !TargetPin) return false;
+			if (SourcePin->Direction != EGPD_Output || TargetPin->Direction != EGPD_Input)
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation, TEXT("Disconnects must be output-to-input"));
+				return false;
+			}
+			PlacementDisconnects.Add({ FromId, FromPinName, ToId, ToPinName,
+				SourcePin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec });
+			if (SourcePin->LinkedTo.Contains(TargetPin))
+			{
+				SourcePin->BreakLinkTo(TargetPin);
+			}
+			else if (!bReplayDisconnect)
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					FString::Printf(TEXT("disconnect %d: pin '%s' is not linked to pin '%s'"), Index, *FromPinName, *ToPinName));
+				return false;
+			}
+			TSharedPtr<FJsonObject> NormalizedDisconnect = MakeShared<FJsonObject>();
+			NormalizedDisconnect->SetObjectField(TEXT("from"), *FromPtr);
+			NormalizedDisconnect->SetObjectField(TEXT("to"), *ToPtr);
+			NormalizedDisconnects.Add(MakeShared<FJsonValueObject>(NormalizedDisconnect));
+		}
+	}
+	if (NormalizedDisconnects.Num() > 0)
+	{
+		Normalized->SetArrayField(TEXT("disconnect"), NormalizedDisconnects);
+	}
 
 	TArray<TSharedPtr<FJsonValue>> NormalizedConnections;
 	TSet<FString> ConnectedInputs;
@@ -2401,6 +2745,7 @@ bool FCortexGraphPatchOps::Preflight(
 				bImplementationHasParentCall ? TEXT("entry endpoints are not supported for explicit parent-call implementations") : TEXT("entry endpoints require an implementation target"));
 			return false;
 		}
+		if (RefuseResultEndpoint(*FromPtr, *ToPtr)) return false;
 		if ((*FromPtr)->HasField(TEXT("client_id")) && !ClientIds.Contains(FromId))
 		{
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, FString::Printf(TEXT("Forward or unknown source client_id '%s'"), *FromId));
@@ -2419,6 +2764,14 @@ bool FCortexGraphPatchOps::Preflight(
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation, TEXT("Connections must be output-to-input"));
 			return false;
 		}
+		// Exec inputs accept any number of links (K2 models execution as many-to-one); only data
+		// inputs are exclusive. The schema check below still refuses a duplicate edge because an
+		// exec output that is already linked answers BREAK_OTHERS rather than MAKE. The
+		// implementation parent call keeps its single-link terminal: a patch splices it in only
+		// after disconnecting the entry link, so an already-linked input there stays refused.
+		const bool bExecInput = UEdGraphSchema_K2::IsExecPin(*TargetPin);
+		const bool bParentCallExecInput = bExecInput
+			&& Cast<UK2Node_CallParentFunction>(TargetPin->GetOwningNode()) != nullptr;
 		const FString InputKey = ToId + TEXT(".") + TargetPin->PinName.ToString();
 		bool bHasPlannedDefault = false;
 		for (const FString& DefaultPin : DefaultPins.FindRef(ToId))
@@ -2429,7 +2782,7 @@ bool FCortexGraphPatchOps::Preflight(
 				break;
 			}
 		}
-		if (ConnectedInputs.Contains(InputKey) || ExistingDefaultInputs.Contains(InputKey) || bHasPlannedDefault)
+		if (!bExecInput && (ConnectedInputs.Contains(InputKey) || ExistingDefaultInputs.Contains(InputKey) || bHasPlannedDefault))
 		{
 			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation, FString::Printf(TEXT("Input '%s' has competing connection/default"), *InputKey));
 			return false;
@@ -2438,8 +2791,14 @@ bool FCortexGraphPatchOps::Preflight(
 		// may already model the native link through its cloned proxies, so re-creating the link here
 		// would look like replacing a competing native link. The exact native edge is verified
 		// against the live asset by the reuse comparison that decides this request is a replay.
+		const TSharedPtr<FJsonObject>& FromEndpoint = *FromPtr;
+		const TSharedPtr<FJsonObject>& ToEndpoint = *ToPtr;
 		const bool bReplayEdge = CreatedClientIds.Num() == 0 && OutPrepared.ReusedClientIds.Num() > 0
-			&& (!bFromEntry || OutPrepared.bHasEntryNode) && (!bToEntry || OutPrepared.bHasEntryNode);
+			&& (!bFromEntry || OutPrepared.bHasEntryNode) && (!bToEntry || OutPrepared.bHasEntryNode)
+			&& (!FromEndpoint->HasField(TEXT("result")) || OutPrepared.bHasResultNode)
+			&& (!ToEndpoint->HasField(TEXT("result")) || OutPrepared.bHasResultNode)
+			&& (!FromEndpoint->HasField(TEXT("parent_call")) || OutPrepared.bHasParentCallNode)
+			&& (!ToEndpoint->HasField(TEXT("parent_call")) || OutPrepared.bHasParentCallNode);
 		if (!bReplayEdge)
 		{
 			const UEdGraphSchema* Schema = PlanningGraph->GetSchema();
@@ -2453,7 +2812,7 @@ bool FCortexGraphPatchOps::Preflight(
 					return false;
 				}
 			}
-			if (TargetPin->LinkedTo.Num() > 0)
+			if ((!bExecInput || bParentCallExecInput) && TargetPin->LinkedTo.Num() > 0)
 			{
 				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation, FString::Printf(TEXT("Input '%s' has competing connection/default"), *InputKey));
 				return false;
@@ -2465,6 +2824,8 @@ bool FCortexGraphPatchOps::Preflight(
 			}
 		}
 		ConnectedInputs.Add(InputKey);
+		PlacementConnections.Add({ FromId, FromPinName, ToId, ToPinName,
+			SourcePin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec });
 		TSharedPtr<FJsonObject> NormalizedConnection = MakeShared<FJsonObject>();
 		NormalizedConnection->SetObjectField(TEXT("from"), *FromPtr);
 		NormalizedConnection->SetObjectField(TEXT("to"), *ToPtr);
@@ -2472,6 +2833,100 @@ bool FCortexGraphPatchOps::Preflight(
 		OutPrepared.PlannedConnectionKeys.Add(FromId + TEXT(".") + FromPinName + TEXT("->") + InputKey);
 	}
 	Normalized->SetArrayField(TEXT("connections"), NormalizedConnections);
+	if (PlacementNodes.Num() > 0)
+	{
+		TMap<FString, UEdGraphNode*> ReservedNodes;
+		for (const TCHAR* Locator : { TEXT("entry"), TEXT("result"), TEXT("parent_call") })
+		{
+			if (UEdGraphNode* const* Found = PlannedNodes.Find(Locator))
+			{
+				ReservedNodes.Add(Locator, *Found);
+			}
+		}
+		if (TargetGraph != nullptr)
+		{
+			// A pinned function graph has exactly one entry and result in the normal case; expose them
+			// as placement anchors so a patch does not need a prior graph read to find their GUIDs.
+			UEdGraphNode* EntryNode = nullptr;
+			int32 EntryCount = 0;
+			UEdGraphNode* ResultNode = nullptr;
+			int32 ResultCount = 0;
+			for (UEdGraphNode* Node : TargetGraph->Nodes)
+			{
+				if (Node == nullptr)
+				{
+					continue;
+				}
+				if (Cast<UK2Node_FunctionEntry>(Node))
+				{
+					EntryNode = Node;
+					++EntryCount;
+				}
+				else if (Cast<UK2Node_FunctionResult>(Node))
+				{
+					ResultNode = Node;
+					++ResultCount;
+				}
+			}
+			if (EntryCount == 1 && !ReservedNodes.Contains(TEXT("entry")))
+			{
+				ReservedNodes.Add(TEXT("entry"), EntryNode);
+			}
+			if (ResultCount == 1 && !ReservedNodes.Contains(TEXT("result")))
+			{
+				ReservedNodes.Add(TEXT("result"), ResultNode);
+			}
+		}
+		FCortexPatchLayoutPlan LayoutPlan;
+		UEdGraph* PlacementGraph = TargetGraph;
+		if (!PlacementGraph && bImplementationTarget && bImplementationWouldCreate && bImplementationIsEvent
+			&& Blueprint->UbergraphPages.Num() > 0)
+		{
+			// A new event implementation lands in the shared ubergraph page, so its default events
+			// are established bodies the new nodes must avoid.
+			PlacementGraph = Blueprint->UbergraphPages[0];
+		}
+		if (!FCortexGraphPatchPlacement::Plan(PlacementGraph, ReservedNodes, PlacementNodes,
+			PlacementConnections, PlacementDisconnects, bMakeRoom, LayoutPlan, OutError))
+		{
+			return false;
+		}
+		for (const FCortexPatchPlacementNode& PlacementNode : PlacementNodes)
+		{
+			if (!PlacementNode.bCreated || PlacementNode.bHasExplicitPosition) continue;
+			if (const FIntPoint* Position = LayoutPlan.Positions.Find(PlacementNode.ClientId))
+			{
+				if (TSharedPtr<FJsonObject>* NormalizedNode = NormalizedNodeById.Find(PlacementNode.ClientId))
+				{
+					(*NormalizedNode)->SetObjectField(TEXT("resolved_position"), MakePatchPositionJson(*Position));
+				}
+			}
+		}
+		if (LayoutPlan.Shifts.Num() > 0)
+		{
+			TArray<TSharedPtr<FJsonValue>> ShiftValues;
+			for (const FCortexPatchPlacementShift& Shift : LayoutPlan.Shifts)
+			{
+				TSharedPtr<FJsonObject> ShiftJson = MakeShared<FJsonObject>();
+				ShiftJson->SetStringField(TEXT("node_guid"), Shift.NodeGuid.ToString());
+				ShiftJson->SetObjectField(TEXT("from"), MakePatchPositionJson(Shift.From));
+				ShiftJson->SetObjectField(TEXT("to"), MakePatchPositionJson(Shift.To));
+				ShiftValues.Add(MakeShared<FJsonValueObject>(ShiftJson));
+			}
+			Normalized->SetArrayField(TEXT("layout_shifts"), ShiftValues);
+		}
+		OutPrepared.PlannedPositions = LayoutPlan.Positions;
+		OutPrepared.LayoutInventory = LayoutPlan.Inventory;
+		for (const FString& ClientId : LayoutPlan.UnplacedClientIds)
+		{
+			OutPrepared.PlannedDiagnostics.Add(FString::Printf(
+				TEXT("UNPLACED_NODE: '%s' created at (0,0); pass position or placement, or run auto_layout"), *ClientId));
+		}
+	}
+	if (NormalizedLayout.IsValid())
+	{
+		Normalized->SetObjectField(TEXT("layout"), NormalizedLayout);
+	}
 	Normalized->SetBoolField(TEXT("compile"), bCompile);
 	Normalized->SetBoolField(TEXT("allow_noop"), bAllowNoop);
 	Normalized->SetObjectField(TEXT("resolved_symbol"), SymbolJson.IsValid() ? SymbolJson : MakeShared<FJsonObject>());
@@ -2495,7 +2950,7 @@ bool FCortexGraphPatchOps::Preflight(
 	}
 
 	const bool bHasPlannedIntent = NormalizedNodes.Num() > 0 || NormalizedConnections.Num() > 0
-		|| NormalizedPinUpdates.Num() > 0 || bImplementationWouldCreate;
+		|| NormalizedDisconnects.Num() > 0 || NormalizedPinUpdates.Num() > 0 || bImplementationWouldCreate;
 	OutPrepared.bChanged = bHasPlannedIntent && !OutPrepared.bFullyReused;
 	if (TargetGraph && !OutPrepared.bChanged && !bAllowNoop && !bHasPlannedIntent)
 	{
@@ -2503,25 +2958,11 @@ bool FCortexGraphPatchOps::Preflight(
 		return false;
 	}
 
-	FString Intent;
-	Intent += TEXT("graph_patch_v1|");
-	Intent += CanonicalObject(Normalized);
-	Intent += TEXT("|fingerprint=");
-	Intent += OutPrepared.FingerprintBefore->GetStringField(TEXT("graph_authoring_hash"));
-	Intent += TEXT("|engine=UE5.8|schema=K2");
-	FTCHARToUTF8 Utf8(*Intent);
-	const FIoHash Digest = FIoHash::HashBuffer(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
-	OutPrepared.ValidationHash = LexToString(Digest);
+	OutPrepared.ValidationHash = ComputePatchValidationHash(Normalized, OutPrepared.FingerprintBefore);
 
-	if (!bDryRun)
+	if (!bDryRun && !VerifyExpectedPatchValidationHash(Params, OutPrepared.ValidationHash, OutError))
 	{
-		FString ExpectedToken;
-		Params->TryGetStringField(TEXT("expected_validation_hash"), ExpectedToken);
-		if (ExpectedToken != OutPrepared.ValidationHash)
-		{
-			OutError = FCortexCommandRouter::Error(CortexErrorCodes::StalePrecondition, TEXT("expected_validation_hash does not match current preflight intent"));
-			return false;
-		}
+		return false;
 	}
 	return true;
 }
@@ -2663,6 +3104,25 @@ struct FGraphPatchJournal
 	};
 	/** Pre-request editor state of touched existing nodes, which engine paths derive from links. */
 	TArray<FNodeStateEntry> NodeStates;
+
+	struct FNodePositionEntry
+	{
+		FGuid NodeGuid;
+		int32 X = 0;
+		int32 Y = 0;
+	};
+	/** Pre-request positions of established nodes a make-room shift moves. */
+	TArray<FNodePositionEntry> NodePositions;
+
+	void JournalPosition(UEdGraphNode* Node)
+	{
+		if (!Node || !Node->NodeGuid.IsValid()) return;
+		for (const FNodePositionEntry& Existing : NodePositions)
+		{
+			if (Existing.NodeGuid == Node->NodeGuid) return;
+		}
+		NodePositions.Add({ Node->NodeGuid, Node->NodePosX, Node->NodePosY });
+	}
 
 	struct FPinLinkTarget
 	{
@@ -3569,6 +4029,16 @@ bool RestoreJournal(UBlueprint* Blueprint, FGraphPatchJournal& Journal)
 		Node->bCommentBubbleVisible = Journal.NodeStates[Index].bCommentBubbleVisible;
 	}
 
+	for (int32 Index = Journal.NodePositions.Num() - 1; Index >= 0; --Index)
+	{
+		UEdGraphNode* Node = nullptr;
+		FindNodeByGuid(Blueprint, Journal.NodePositions[Index].NodeGuid, Node);
+		if (!Node) continue;
+		Node->Modify();
+		Node->NodePosX = Journal.NodePositions[Index].X;
+		Node->NodePosY = Journal.NodePositions[Index].Y;
+	}
+
 	for (int32 Index = Journal.AddedNodeGuids.Num() - 1; Index >= 0; --Index)
 	{
 		UEdGraphNode* Node = nullptr;
@@ -3641,7 +4111,8 @@ bool CompileTargetBlueprint(UBlueprint* Blueprint, const FName Operation, TArray
 #endif
 	FCompilerResultsLog Log;
 	Log.bAnnotateMentionedNodes = false;
-	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &Log);
+	// SkipSave: persistence is owned by the request's explicit save flag, never by the editor's Save on Compile preference.
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave, &Log);
 	FCortexGraphPatchOps::CollectCompilerDiagnostics(Log, OutDiagnostics);
 	return Log.NumErrors == 0 && Blueprint->Status != BS_Error;
 }
@@ -3658,6 +4129,16 @@ bool ResolveLiveNode(
 	{
 		if (!Locators.bHasEntryNode) return false;
 		NodeGuid = Locators.EntryNodeGuid;
+	}
+	else if (Identity == TEXT("result") && !Locators.NodeGuidByClientId.Contains(Identity))
+	{
+		if (!Locators.bHasResultNode) return false;
+		NodeGuid = Locators.ResultNodeGuid;
+	}
+	else if (Identity == TEXT("parent_call") && !Locators.NodeGuidByClientId.Contains(Identity))
+	{
+		if (!Locators.bHasParentCallNode) return false;
+		NodeGuid = Locators.ParentCallNodeGuid;
 	}
 	else if (const FGuid* Mapped = Locators.NodeGuidByClientId.Find(Identity))
 	{
@@ -3756,12 +4237,34 @@ bool CompareNodeSymbol(
 		const FString NativeOwner = Variable->VariableReference.IsSelfContext()
 			? FString(TEXT("self"))
 			: DeclaredOwnerPath(Variable->VariableReference.GetMemberParentClass());
+		// A member on the Blueprint's own hierarchy is planned as a self reference, which records no owner.
+		// Without a declared owner the reference form is still part of the identity: a self getter must not
+		// satisfy a request for an external one, or the reverse.
+		const bool bNativeSelf = Variable->VariableReference.IsSelfContext();
 		OutExpected = bOwnerDeclared
-			? FString::Printf(TEXT("%s|%s"), *Symbol.MemberName.ToString(), *Symbol.ContextClassPath)
-			: Symbol.MemberName.ToString();
+			? FString::Printf(TEXT("%s|%s"), *Symbol.MemberName.ToString(), Symbol.bSelfContext ? TEXT("self") : *Symbol.ContextClassPath)
+			: (Symbol.bSelfContext ? Symbol.MemberName.ToString() : FString::Printf(TEXT("%s|external"), *Symbol.MemberName.ToString()));
 		OutActual = bOwnerDeclared
 			? FString::Printf(TEXT("%s|%s"), *NativeName, *NativeOwner)
-			: NativeName;
+			: (bNativeSelf ? NativeName : FString::Printf(TEXT("%s|external"), *NativeName));
+		return true;
+	}
+
+	if (const UK2Node_ComponentBoundEvent* BoundEvent = Cast<UK2Node_ComponentBoundEvent>(Live))
+	{
+		FString ComponentName;
+		FString DelegateName;
+		if (!Params.IsValid()
+			|| !Params->TryGetStringField(TEXT("component_name"), ComponentName)
+			|| !Params->TryGetStringField(TEXT("delegate_name"), DelegateName))
+		{
+			// The family requires both selectors; a planned identity without them can never match.
+			OutFailure = TEXT("planned component-bound event declares no component/delegate");
+			return false;
+		}
+		OutExpected = FString::Printf(TEXT("%s|%s"), *ComponentName, *DelegateName);
+		OutActual = FString::Printf(TEXT("%s|%s"),
+			*BoundEvent->ComponentPropertyName.ToString(), *BoundEvent->DelegatePropertyName.ToString());
 		return true;
 	}
 
@@ -3946,13 +4449,31 @@ bool CompareNodeSymbol(
 		return true;
 	}
 
+	if (FCortexGraphPropertyAccess::IsPropertyAccessNode(Live))
+	{
+		TArray<FString> RequestedPath;
+		FString ParseError;
+		if (!FCortexGraphPropertyAccess::ParsePathParam(Params, RequestedPath, ParseError))
+		{
+			OutFailure = FString::Printf(TEXT("planned property access path is invalid: %s"), *ParseError);
+			return false;
+		}
+		TArray<FString> NativePath;
+		FCortexGraphPropertyAccess::ReadPath(Live, NativePath);
+		// Cortex creates the Automatic call site (NAME_None); a reused node switched to another call site differs.
+		OutExpected = FString::Printf(TEXT("%s|context=None"), *FString::Join(RequestedPath, TEXT(".")));
+		OutActual = FString::Printf(TEXT("%s|context=%s"), *FString::Join(NativePath, TEXT(".")),
+			*FCortexGraphPropertyAccess::ReadContextId(Live).ToString());
+		return true;
+	}
+
 	// A selector this build cannot compare natively means the node identity was never verified:
 	// fail closed instead of reporting success.
 	if (Params.IsValid())
 	{
 		static const TCHAR* const UnverifiableSelectors[] = {
 			TEXT("function_name"), TEXT("member"), TEXT("variable_name"), TEXT("class"), TEXT("target_class"),
-			TEXT("enum_name"), TEXT("macro_path"), TEXT("delegate_name"), TEXT("timeline_name")
+			TEXT("enum_name"), TEXT("macro_path"), TEXT("delegate_name"), TEXT("timeline_name"), TEXT("path")
 		};
 		for (const TCHAR* Selector : UnverifiableSelectors)
 		{
@@ -4110,6 +4631,13 @@ bool ComparePlannedNodeAgainstNative(
 	FName Family;
 	UClass* ResolvedClass = nullptr;
 	FCortexGraphNodeContract::ResolveFamily(NodeClassName, Family, ResolvedClass);
+	const TSharedPtr<FJsonObject>* ExpectedParamsPtr = nullptr;
+	TSharedPtr<FJsonObject> ExpectedParams;
+	if (NodeJson->TryGetObjectField(TEXT("params"), ExpectedParamsPtr) && ExpectedParamsPtr && ExpectedParamsPtr->IsValid())
+	{
+		ExpectedParams = *ExpectedParamsPtr;
+	}
+	ResolvedClass = FCortexGraphNodeContract::ResolveConstructionClass(ResolvedClass, ExpectedParams);
 	FString ExpectedClass = ResolvedClass ? ResolvedClass->GetPathName() : FString();
 	if (Faults.InjectClass())
 	{
@@ -4155,6 +4683,19 @@ bool ComparePlannedNodeAgainstNative(
 		if (Live->NodePosX != PlannedX || Live->NodePosY != PlannedY)
 		{
 			OutFailure = FString::Printf(TEXT("planned node '%s' position mismatch: expected (%d,%d), found (%d,%d)"),
+				*ClientId, PlannedX, PlannedY, Live->NodePosX, Live->NodePosY);
+			return false;
+		}
+	}
+	const TSharedPtr<FJsonObject>* ResolvedPositionPtr = nullptr;
+	if (NodeJson->TryGetObjectField(TEXT("resolved_position"), ResolvedPositionPtr)
+		&& ResolvedPositionPtr && ResolvedPositionPtr->IsValid())
+	{
+		const int32 PlannedX = (*ResolvedPositionPtr)->GetIntegerField(TEXT("x"));
+		const int32 PlannedY = (*ResolvedPositionPtr)->GetIntegerField(TEXT("y"));
+		if (Live->NodePosX != PlannedX || Live->NodePosY != PlannedY)
+		{
+			OutFailure = FString::Printf(TEXT("planned node '%s' resolved position mismatch: expected (%d,%d), found (%d,%d)"),
 				*ClientId, PlannedX, PlannedY, Live->NodePosX, Live->NodePosY);
 			return false;
 		}
@@ -4295,6 +4836,60 @@ bool CompareEntrySymbol(
 	return true;
 }
 
+/** Every planned disconnect, resolved through the durable locators, must be unlinked in the native graph. */
+bool ComparePlannedDisconnects(
+	UBlueprint* Blueprint,
+	const FCortexGraphPreparedPatch& Prepared,
+	const FCortexGraphPatchLocators& Locators,
+	FString& OutFailure)
+{
+	const TArray<TSharedPtr<FJsonValue>>* Disconnects = nullptr;
+	if (!Prepared.NormalizedRequest->TryGetArrayField(TEXT("disconnect"), Disconnects) || !Disconnects) return true;
+	for (int32 Index = 0; Index < Disconnects->Num(); ++Index)
+	{
+		const TSharedPtr<FJsonObject> Disconnect = (*Disconnects)[Index]->AsObject();
+		const TSharedPtr<FJsonObject>* FromPtr = nullptr;
+		const TSharedPtr<FJsonObject>* ToPtr = nullptr;
+		if (!Disconnect.IsValid()
+			|| !Disconnect->TryGetObjectField(TEXT("from"), FromPtr) || !FromPtr || !FromPtr->IsValid()
+			|| !Disconnect->TryGetObjectField(TEXT("to"), ToPtr) || !ToPtr || !ToPtr->IsValid())
+		{
+			OutFailure = FString::Printf(TEXT("normalized planned disconnect %d is invalid"), Index);
+			return false;
+		}
+		FString FromId, FromPinName, ToId, ToPinName;
+		bool bFromEntry = false;
+		bool bToEntry = false;
+		FCortexCommandResult EndpointError;
+		if (!ParseEndpoint(*FromPtr, FromId, FromPinName, bFromEntry, EndpointError, TEXT("disconnect.from"))
+			|| !ParseEndpoint(*ToPtr, ToId, ToPinName, bToEntry, EndpointError, TEXT("disconnect.to")))
+		{
+			OutFailure = EndpointError.ErrorMessage;
+			return false;
+		}
+		UEdGraphNode* SourceNode = nullptr;
+		UEdGraphNode* TargetNode = nullptr;
+		if (!ResolveLiveNode(Blueprint, Locators, FromId, SourceNode) || !ResolveLiveNode(Blueprint, Locators, ToId, TargetNode))
+		{
+			OutFailure = FString::Printf(TEXT("planned disconnect %d no longer re-resolves its endpoints"), Index);
+			return false;
+		}
+		const UEdGraphPin* SourcePin = SourceNode->FindPin(FName(*FromPinName));
+		const UEdGraphPin* TargetPin = TargetNode->FindPin(FName(*ToPinName));
+		if (!SourcePin || !TargetPin)
+		{
+			OutFailure = FString::Printf(TEXT("planned disconnect %d no longer resolves pin '%s' -> '%s'"), Index, *FromPinName, *ToPinName);
+			return false;
+		}
+		if (SourcePin->LinkedTo.Contains(const_cast<UEdGraphPin*>(TargetPin)))
+		{
+			OutFailure = FString::Printf(TEXT("planned disconnect %d is still linked in the native graph"), Index);
+			return false;
+		}
+	}
+	return true;
+}
+
 bool ComparePlannedEdges(
 	UBlueprint* Blueprint,
 	const FCortexGraphPreparedPatch& Prepared,
@@ -4349,7 +4944,11 @@ bool ComparePlannedEdges(
 				Index, *FromPinName, *ToPinName);
 			return false;
 		}
-		if (!SourcePin->LinkedTo.Contains(TargetPin) || TargetPin->LinkedTo.Num() != 1)
+		// An exec input fans in (K2 models execution as many-to-one): the planned edge must exist,
+		// and only a data input stays its exclusive link. The implementation parent call keeps its
+		// single-link terminal contract, which the normalizer refuses to fan in.
+		const bool bExecInput = UEdGraphSchema_K2::IsExecPin(*TargetPin);
+		if (!SourcePin->LinkedTo.Contains(TargetPin) || (!bExecInput && TargetPin->LinkedTo.Num() != 1))
 		{
 			OutFailure = FString::Printf(TEXT("planned edge %d is not exactly the requested native link"), Index);
 			return false;
@@ -4540,6 +5139,7 @@ bool ComparePlannedIntentAgainstNative(
 	if (!ComparePlannedPinUpdates(Blueprint, Prepared, Faults, OutFailure)) return false;
 	if (!CompareEntrySymbol(Blueprint, Prepared, Locators, bCompiled, OutFailure)) return false;
 	if (!CompareImplementationParentCall(Blueprint, Prepared, Locators, OutFailure)) return false;
+	if (!ComparePlannedDisconnects(Blueprint, Prepared, Locators, OutFailure)) return false;
 	if (!ComparePlannedEdges(Blueprint, Prepared, Locators, Faults, OutFailure)) return false;
 	return true;
 }
@@ -4555,6 +5155,39 @@ bool VerifyAppliedState(
 	if (!ComparePlannedIntentAgainstNative(Blueprint, Prepared, Journal.Locators, bCompiled, true, OutFailure))
 	{
 		return false;
+	}
+	const TArray<TSharedPtr<FJsonValue>>* LayoutShiftValues = nullptr;
+	if (Prepared.NormalizedRequest->TryGetArrayField(TEXT("layout_shifts"), LayoutShiftValues) && LayoutShiftValues)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *LayoutShiftValues)
+		{
+			const TSharedPtr<FJsonObject> ShiftJson = Value.IsValid() ? Value->AsObject() : nullptr;
+			const TSharedPtr<FJsonObject>* ToPtr = nullptr;
+			FString NodeGuidText;
+			FGuid NodeGuid;
+			if (!ShiftJson.IsValid()
+				|| !ShiftJson->TryGetStringField(TEXT("node_guid"), NodeGuidText) || !FGuid::Parse(NodeGuidText, NodeGuid)
+				|| !ShiftJson->TryGetObjectField(TEXT("to"), ToPtr) || !ToPtr || !ToPtr->IsValid())
+			{
+				OutFailure = TEXT("normalized layout shift is invalid");
+				return false;
+			}
+			UEdGraphNode* Node = nullptr;
+			FindNodeByGuid(Blueprint, NodeGuid, Node);
+			if (!Node)
+			{
+				OutFailure = FString::Printf(TEXT("layout shift target %s did not re-resolve after apply"), *NodeGuidText);
+				return false;
+			}
+			const int32 PlannedX = (*ToPtr)->GetIntegerField(TEXT("x"));
+			const int32 PlannedY = (*ToPtr)->GetIntegerField(TEXT("y"));
+			if (Node->NodePosX != PlannedX || Node->NodePosY != PlannedY)
+			{
+				OutFailure = FString::Printf(TEXT("layout shift target %s mismatch: expected (%d,%d), found (%d,%d)"),
+					*NodeGuidText, PlannedX, PlannedY, Node->NodePosX, Node->NodePosY);
+				return false;
+			}
+		}
 	}
 	// A migration additionally proves the replacement terminators, the realized boundary remap and
 	// the preservation capture the authoring comparator cannot express.
@@ -4665,6 +5298,9 @@ bool HandleApplyFailure(
 		// path too (apply fault, compile failure, readback mismatch, blocked unverified recovery),
 		// so the residual mapping of a failed patch stays inspectable.
 		OutOutcome->Locators = Journal.Locators;
+		// A rolled-back patch created no final positions; publishing the planned plan as
+		// `node_positions` would claim state the asset no longer holds.
+		OutOutcome->NodePositions.Reset();
 	}
 	if (Journal.Transaction)
 	{
@@ -4771,7 +5407,7 @@ bool HandleApplyFailure(
 			FCortexGraphPatchOps::TrimDiagnostics(OutOutcome->Diagnostics);
 		}
 		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
-			TEXT("Graph patch recovery verification failed; asset is blocked from mutation"));
+			TEXT("Graph patch recovery verification failed; asset is blocked from mutation. The unverified state stays dirty in memory and was not saved; discard it with core.reload_asset to restore the saved package and clear the block"));
 		return false;
 	}
 
@@ -5822,6 +6458,8 @@ bool ApplyPrepared(
 		return false;
 	}
 	UEdGraphNode* ImplementationEntry = nullptr;
+	UEdGraphNode* ImplementationResult = nullptr;
+	UEdGraphNode* ImplementationParentCall = nullptr;
 	UEdGraph* Graph = nullptr;
 	FCortexGraphPatchState ImplementationState;
 	const TSharedPtr<FJsonObject>* GraphRefPtr = nullptr;
@@ -5882,11 +6520,91 @@ bool ApplyPrepared(
 			Journal.Locators.EntryNodeGuid = ImplementationEntry->NodeGuid;
 			Journal.Locators.bHasEntryNode = true;
 		}
+		// Reserved locator `result`: addressable only when the function graph has exactly one result node.
+		int32 ResultNodeCount = 0;
+		for (UEdGraphNode* Candidate : Graph->Nodes)
+		{
+			if (Cast<UK2Node_FunctionResult>(Candidate))
+			{
+				++ResultNodeCount;
+				ImplementationResult = Candidate;
+			}
+		}
+		if (ResultNodeCount != 1)
+		{
+			ImplementationResult = nullptr;
+		}
+		if (ImplementationResult && ImplementationResult->NodeGuid.IsValid())
+		{
+			Journal.Locators.ResultNodeGuid = ImplementationResult->NodeGuid;
+			Journal.Locators.bHasResultNode = true;
+		}
+		// Reserved locator `parent_call`: the single parent-call node the engine inserts for a BlueprintCallable override.
+		int32 ParentCallNodeCount = 0;
+		for (UEdGraphNode* Candidate : Graph->Nodes)
+		{
+			if (Cast<UK2Node_CallParentFunction>(Candidate))
+			{
+				++ParentCallNodeCount;
+				ImplementationParentCall = Candidate;
+			}
+		}
+		// An event implementation lives in a shared ubergraph page: a parent call there may belong to another event.
+		if (ParentCallNodeCount != 1 || !Cast<UK2Node_FunctionEntry>(ImplementationEntry))
+		{
+			ImplementationParentCall = nullptr;
+		}
+		if (ImplementationParentCall && ImplementationParentCall->NodeGuid.IsValid())
+		{
+			Journal.Locators.ParentCallNodeGuid = ImplementationParentCall->NodeGuid;
+			Journal.Locators.bHasParentCallNode = true;
+		}
 	}
 
 	if (Journal.AddedGraphs.Num() > 0 && ShouldInjectApplyFault(TEXT("implementation_graph")))
 	{
 		return Fail(TEXT("Test fault injected after implementation graph creation"));
+	}
+
+	// `layout.make_room` shifts are part of the approved intent: replay them before the first new
+	// node is placed, and journal the pre-request position so recovery restores it.
+	const TArray<TSharedPtr<FJsonValue>>* LayoutShiftValues = nullptr;
+	if (Prepared.NormalizedRequest->TryGetArrayField(TEXT("layout_shifts"), LayoutShiftValues) && LayoutShiftValues)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *LayoutShiftValues)
+		{
+			const TSharedPtr<FJsonObject> ShiftJson = Value.IsValid() ? Value->AsObject() : nullptr;
+			const TSharedPtr<FJsonObject>* FromPtr = nullptr;
+			const TSharedPtr<FJsonObject>* ToPtr = nullptr;
+			FString NodeGuidText;
+			FGuid NodeGuid;
+			if (!ShiftJson.IsValid()
+				|| !ShiftJson->TryGetStringField(TEXT("node_guid"), NodeGuidText) || !FGuid::Parse(NodeGuidText, NodeGuid)
+				|| !ShiftJson->TryGetObjectField(TEXT("from"), FromPtr) || !FromPtr || !FromPtr->IsValid()
+				|| !ShiftJson->TryGetObjectField(TEXT("to"), ToPtr) || !ToPtr || !ToPtr->IsValid())
+			{
+				return Fail(TEXT("Prepared layout shift is invalid"));
+			}
+			UEdGraphNode* ShiftNode = nullptr;
+			FindNodeByGuid(Blueprint, NodeGuid, ShiftNode);
+			if (!ShiftNode || ShiftNode->GetGraph() != Graph)
+			{
+				return Fail(TEXT("a prepared layout shift target no longer resolves in the target graph"));
+			}
+			const int32 FromX = (*FromPtr)->GetIntegerField(TEXT("x"));
+			const int32 FromY = (*FromPtr)->GetIntegerField(TEXT("y"));
+			const int32 ToX = (*ToPtr)->GetIntegerField(TEXT("x"));
+			const int32 ToY = (*ToPtr)->GetIntegerField(TEXT("y"));
+			if (ShiftNode->NodePosX != FromX || ShiftNode->NodePosY != FromY)
+			{
+				return Fail(TEXT("a prepared layout shift no longer matches the live node position"));
+			}
+			Journal.JournalPosition(ShiftNode);
+			Graph->Modify();
+			ShiftNode->Modify();
+			ShiftNode->NodePosX = ToX;
+			ShiftNode->NodePosY = ToY;
+		}
 	}
 
 	TMap<FString, UEdGraphNode*> NodesById;
@@ -5896,6 +6614,8 @@ bool ApplyPrepared(
 	}
 	const TArray<TSharedPtr<FJsonValue>>& Nodes = Prepared.NormalizedRequest->GetArrayField(TEXT("nodes"));
 	if (ImplementationEntry) NodesById.Add(TEXT("entry"), ImplementationEntry);
+	if (ImplementationResult) NodesById.Add(TEXT("result"), ImplementationResult);
+	if (ImplementationParentCall) NodesById.Add(TEXT("parent_call"), ImplementationParentCall);
 
 	Graph->Modify();
 	int32 CreatedByPatchNodes = 0;
@@ -5916,7 +6636,13 @@ bool ApplyPrepared(
 		{
 			return Fail(TEXT("Prepared node has no deterministic identity"));
 		}
-		UEdGraphNode* Node = NewObject<UEdGraphNode>(Graph, NodeClass, NAME_None, RF_Transactional);
+		const TSharedPtr<FJsonObject>* ClassParamsPtr = nullptr;
+		TSharedPtr<FJsonObject> ClassParams;
+		if (NodeJson->TryGetObjectField(TEXT("params"), ClassParamsPtr) && ClassParamsPtr && ClassParamsPtr->IsValid())
+		{
+			ClassParams = *ClassParamsPtr;
+		}
+		UEdGraphNode* Node = NewObject<UEdGraphNode>(Graph, FCortexGraphNodeContract::ResolveConstructionClass(NodeClass, ClassParams), NAME_None, RF_Transactional);
 		Node->NodeGuid = *DerivedGuid;
 		const TSharedPtr<FJsonObject>* ParamsPtr = nullptr;
 		FString ApplyError;
@@ -5925,6 +6651,7 @@ bool ApplyPrepared(
 		{
 			return Fail(ApplyError);
 		}
+		FCortexGraphNodeOps::PlaceNewAnimNode(Node);
 		if (Node->Pins.Num() == 0)
 		{
 			Node->AllocateDefaultPins();
@@ -5939,8 +6666,17 @@ bool ApplyPrepared(
 				CompositeNode->AllocateDefaultPins();
 			}
 		}
+		else if (UK2Node_FunctionResult* ResultNode = Cast<UK2Node_FunctionResult>(Node))
+		{
+			ResultNode->PostPlacedNewNode();
+		}
 		const TSharedPtr<FJsonObject>* PositionPtr = nullptr;
-		if (NodeJson->TryGetObjectField(TEXT("position"), PositionPtr) && PositionPtr && PositionPtr->IsValid())
+		if ((!NodeJson->TryGetObjectField(TEXT("position"), PositionPtr) || !PositionPtr || !PositionPtr->IsValid())
+			&& (!NodeJson->TryGetObjectField(TEXT("resolved_position"), PositionPtr) || !PositionPtr || !PositionPtr->IsValid()))
+		{
+			PositionPtr = nullptr;
+		}
+		if (PositionPtr && PositionPtr->IsValid())
 		{
 			Node->NodePosX = (*PositionPtr)->GetIntegerField(TEXT("x"));
 			Node->NodePosY = (*PositionPtr)->GetIntegerField(TEXT("y"));
@@ -6001,6 +6737,46 @@ bool ApplyPrepared(
 		JournalNodeState(Node, Journal);
 		JournalPinDefault(Pin, Journal);
 		if (!FCortexGraphPinDefaults::ApplyDefault(Pin, *LiteralPtr, DefaultError)) return Fail(DefaultError.ErrorMessage);
+	}
+
+	// Links to remove run before every connection. Each touched node's pin identity is journaled first, so a
+	// failed apply restores the removed link exactly.
+	const TArray<TSharedPtr<FJsonValue>>* DisconnectValues = nullptr;
+	if (Prepared.NormalizedRequest->TryGetArrayField(TEXT("disconnect"), DisconnectValues) && DisconnectValues)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *DisconnectValues)
+		{
+			const TSharedPtr<FJsonObject> Disconnect = Value->AsObject();
+			const TSharedPtr<FJsonObject>* FromPtr = nullptr;
+			const TSharedPtr<FJsonObject>* ToPtr = nullptr;
+			if (!Disconnect.IsValid() || !Disconnect->TryGetObjectField(TEXT("from"), FromPtr) || !Disconnect->TryGetObjectField(TEXT("to"), ToPtr))
+			{
+				return Fail(TEXT("Prepared disconnect is invalid"));
+			}
+			FString FromId;
+			FString FromPinName;
+			FString ToId;
+			FString ToPinName;
+			bool bFromEntry = false;
+			bool bToEntry = false;
+			FCortexCommandResult EndpointError;
+			if (!ParseEndpoint(*FromPtr, FromId, FromPinName, bFromEntry, EndpointError, TEXT("disconnect.from"))
+				|| !ParseEndpoint(*ToPtr, ToId, ToPinName, bToEntry, EndpointError, TEXT("disconnect.to")))
+			{
+				return Fail(EndpointError.ErrorMessage);
+			}
+			UEdGraphNode* SourceNode = NodesById.FindRef(FromId);
+			UEdGraphNode* TargetNode = NodesById.FindRef(ToId);
+			UEdGraphPin* SourcePin = SourceNode ? SourceNode->FindPin(FName(*FromPinName)) : nullptr;
+			UEdGraphPin* TargetPin = TargetNode ? TargetNode->FindPin(FName(*ToPinName)) : nullptr;
+			if (!SourcePin || !TargetPin) return Fail(TEXT("Prepared disconnect endpoint no longer resolves"));
+			if (!SourcePin->LinkedTo.Contains(TargetPin)) return Fail(TEXT("Prepared disconnect link no longer exists"));
+			JournalNodePins(SourceNode, Journal);
+			JournalNodePins(TargetNode, Journal);
+			JournalNodeState(SourceNode, Journal);
+			JournalNodeState(TargetNode, Journal);
+			SourcePin->BreakLinkTo(TargetPin);
+		}
 	}
 
 	const TArray<TSharedPtr<FJsonValue>>& Connections = Prepared.NormalizedRequest->GetArrayField(TEXT("connections"));
@@ -6095,6 +6871,7 @@ bool SaveVerifiedTargetPackage(
 		Package->GetName(), FPackageName::GetAssetPackageExtension());
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
 	const bool bSaveReported = !ShouldInjectSaveFault()
 		&& UPackage::SavePackage(Package, Blueprint, *Filename, SaveArgs);
 	if (!bSaveReported)
@@ -6301,6 +7078,10 @@ bool FCortexGraphPatchOps::Execute(
 	OutOutcome.RetargetInventory = FCortexGraphRetargetOps::MakeInventory(Prepared.RetargetPlan);
 	OutOutcome.bChanged = Prepared.bChanged;
 	OutOutcome.ReusedClientIds = Prepared.ReusedClientIds;
+	OutOutcome.NodePositions = Prepared.PlannedPositions;
+	OutOutcome.LayoutInventory = Prepared.LayoutInventory;
+	OutOutcome.Diagnostics.Append(Prepared.PlannedDiagnostics);
+	FCortexGraphPatchOps::TrimDiagnostics(OutOutcome.Diagnostics);
 	OutOutcome.bReplayedWithAbsentSource = Prepared.bReplayedWithAbsentSource;
 	if (Prepared.bReplayedWithAbsentSource)
 	{
@@ -6374,6 +7155,19 @@ bool FCortexGraphPatchOps::Execute(
 		return Refuse();
 	}
 	OutOutcome.ReadbackStatus = TEXT("matched");
+	if (Prepared.NodeGuidByClientId.Num() > 0)
+	{
+		OutOutcome.NodePositions.Reset();
+		for (const auto& Pair : Prepared.NodeGuidByClientId)
+		{
+			UEdGraphNode* Live = nullptr;
+			FindNodeByGuid(Blueprint, Pair.Value, Live);
+			if (Live)
+			{
+				OutOutcome.NodePositions.Add(Pair.Key, FIntPoint(Live->NodePosX, Live->NodePosY));
+			}
+		}
+	}
 
 	// A class-specific retirement leaves a compiled artefact behind: the removed component-bound
 	// event and the removed custom event were registered in the generated class by the previous

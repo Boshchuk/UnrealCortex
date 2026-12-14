@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 CORE_DOMAINS = (
     "core",
+    "object",
     "data",
     "blueprint",
     "graph",
@@ -24,6 +25,10 @@ CORE_DOMAINS = (
     "reflect",
     "editor",
     "statetree",
+    "sequencer",
+    "niagara",
+    "metasound",
+    "mvvm",
 )
 
 _OPTIONAL_DOMAINS = ("gen", "anim", "replay")
@@ -76,7 +81,10 @@ if _missing:
 _COMPOSITE_HINTS: dict[str, str] = {
     "core": (
         "core.get_operation_schema and profile_operation_schema return contracts served from the "
-        "connected editor; a capabilities cache never proves a command is executable. Use "
+        "connected editor; a capabilities cache never proves a command is executable. "
+        "core.capabilities returns the compact command index (optional domain/format, "
+        "format='text' for the minimum-token map); it falls back to the Saved capabilities cache "
+        "when the editor is down. Use "
         "graph.describe_node before graph.add_node, and umg.set_widget_variable before referencing "
         "a designer widget from a graph.\n"
     ),
@@ -92,12 +100,23 @@ _COMPOSITE_HINTS: dict[str, str] = {
         "prefer structured Cortex commands first because run_python can mutate assets/files "
         "and bypass normal safeguards.\n"
     ),
+    "object": (
+        "For long-tail reflected properties, use object_cmd instead of editor_cmd run_python: "
+        "describe enumerates property paths with types, values, categories and editability; "
+        "get reads one path; set writes one path with one undo step, dry_run and an explicit "
+        "force escape for EditConst/Transient/Deprecated fields. Composites and domain setters "
+        "remain the preferred route where they exist.\n"
+    ),
     "material": "For creating a full material graph from scratch, use material_compose instead of chaining material_cmd calls.\n",
     "blueprint": "For creating or updating a full Blueprint, use blueprint_compose instead of chaining blueprint_cmd calls.\n",
     "umg": "For creating a complete Widget Blueprint screen, use widget_compose instead of chaining umg_cmd calls.\n",
     "level": "For batch actor operations, use level_compose instead of chaining level_cmd calls.\n",
     "statetree": "For creating or updating a full StateTree structure, use statetree_compose instead of chaining statetree_cmd calls.\n",
     "gen": "AI asset generation. Submit with start_mesh/start_image/start_texturing, then poll with job_status until status is 'imported' or 'failed'. Generation takes 30-180 seconds. On download_failed or import_failed, call retry_import.\n",
+    "sequencer": "Pass the fingerprint object from sequencer.get as expected_fingerprint. Every frame input requires time_unit (tick or display); conversions are exact and never rounded, and readback reports both units with an exact flag. Event keys require an existing zero-parameter UFUNCTION on the bound object. Run validate before saving.\n",
+    "metasound": "Read with metasound_cmd get_graph and pass its fingerprint object as expected_fingerprint to the mutators (dry_run validates without writing; save defaults false). add_node classes are Namespace.Name[.Variant] (the standard sine is UE.Sine.Audio) or a unique bare name; compile reports diagnostics with the node and pin named; audition plays a Source for a bounded window and reports generator_created.\n",
+    "mvvm": "Author data-driven Widget Blueprints: create_viewmodel then add_property (field-notify by default), attach to a widget blueprint (creation_type create_instance for a self-contained widget), then bind_property / bind_event / add_condition / add_list_extension. A binding between different types is refused with CONVERSION_REQUIRED and candidate functions; pass conversion as ClassName:FunctionName. Mutators compile by default (compile=false skips it) and report the compile result; list_bindings shows source, destination, conversion, orphan and compile state; repair reports orphaned bindings without deleting them.\n",
+    "niagara": "Inspect with get_system or get_emitter and pass the fingerprint object as expected_fingerprint. Mutations accept dry_run and save defaults to false; run compile wait=true after structural edits because the engine may not request a second compile while one is outstanding. get_compile_state reports the last applied result plus whether a recompile is requested.\n",
 }
 
 _ANIM_INSPECTION_COMMANDS = {
@@ -106,6 +125,7 @@ _ANIM_INSPECTION_COMMANDS = {
     "get_montage_info",
     "get_skeleton_info",
     "get_animbp_info",
+    "sample_runtime_pose",
 }
 _ANIM_AUTHORING_FAMILIES = {
     "named notify": {"add_named_notify", "update_named_notify", "remove_named_notify"},
@@ -137,6 +157,12 @@ def _build_animation_hint(command_names: set[str]) -> str:
                 "blueprint remove_graph, previewing with dry_run=true first). "
                 "Variables are separate: move them with blueprint adopt_native_member."
             )
+    if "sample_runtime_pose" in command_names:
+        lines.append(
+            "sample_runtime_pose reads bone transforms of a PIE skeletal mesh repeatedly over game time "
+            "(set_time_dilation slows it with the game; space local, component or delta_from_ref) with optional "
+            "anim-instance properties per sample; it needs a running PIE session."
+        )
     lines.append(
         "Use precise canonical selectors for updates/removes, including montage selector { index, name, start_time } "
         "and socket selector { index, socket_name, bone_name }, pass expected_fingerprint for mutations, use "
@@ -243,35 +269,30 @@ _REFLECT_STANDALONE_TOOLS = frozenset({
     "reflect_cache_status",
     "rebuild_graph_cache",
     "query_class_context",
-    "get_dependencies",
-    "query_class_detail",
-    "query_class_hierarchy",
     "impact_analysis",
-    "query_overrides",
-    "get_referencers",
-    "query_usages",
 })
 
 # ui: core/data/blueprint/graph/umg/editor routers; blueprint_compose, widget_compose;
-# profile_operation_schema, schema_generate, editor_restart.
+# profile_operation_schema, schema_generate, editor_restart, editor_start.
 _UI_TOOLSET = frozenset({
-    "core_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "umg_cmd", "editor_cmd",
+    "core_cmd", "object_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "umg_cmd", "editor_cmd",
     "blueprint_compose", "widget_compose",
-    "profile_operation_schema", "schema_generate", "editor_restart",
+    "profile_operation_schema", "schema_generate", "editor_restart", "editor_start",
 })
 
-# blueprint: core/data/blueprint/graph/editor/reflect routers; blueprint_compose; all 11 Reflect
-# standalone tools; profile_operation_schema, schema_generate, editor_restart.
+# blueprint: core/data/blueprint/graph/editor/reflect routers; blueprint_compose; the Reflect
+# standalone tools (the thin wrappers over reflect_cmd commands were removed in issue #225);
+# profile_operation_schema, schema_generate, editor_restart, editor_start.
 _BLUEPRINT_TOOLSET = frozenset({
-    "core_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "editor_cmd", "reflect_cmd",
+    "core_cmd", "object_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "editor_cmd", "reflect_cmd",
     "blueprint_compose",
-    "profile_operation_schema", "schema_generate", "editor_restart",
+    "profile_operation_schema", "schema_generate", "editor_restart", "editor_start",
 }) | _REFLECT_STANDALONE_TOOLS
 
-# data: core/data/editor routers; apply_import_ops_json, schema_generate, editor_restart.
+# data: core/data/editor routers; apply_import_ops_json, schema_generate, editor_restart, editor_start.
 _DATA_TOOLSET = frozenset({
-    "core_cmd", "data_cmd", "editor_cmd",
-    "apply_import_ops_json", "schema_generate", "editor_restart",
+    "core_cmd", "object_cmd", "data_cmd", "editor_cmd",
+    "apply_import_ops_json", "schema_generate", "editor_restart", "editor_start",
 })
 
 _TOOLSETS: dict[str, frozenset[str]] = {

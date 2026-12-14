@@ -4,6 +4,7 @@
 #include "CortexBatchMutation.h"
 #include "CortexCommandRouter.h"
 #include "CortexAssetMutationGuard.h"
+#include "CortexCoreModule.h"
 #include "CortexLogCapture.h"
 #include "Editor.h"
 #include "FileHelpers.h"
@@ -402,61 +403,85 @@ FCortexCommandResult FCortexAssetOps::SaveAsset(const TSharedPtr<FJsonObject>& P
 			continue;
 		}
 
-		UObject* Asset = LoadAssetWithFallbacks(AssetData, AssetPath);
-		if (Asset != nullptr)
-		{
-			Entry->SetStringField(TEXT("asset_type"), GetAssetTypeName(Asset));
-		}
-		UPackage* Package = FindPackage(nullptr, *AssetData.PackageName.ToString());
-		if (Package == nullptr)
-		{
-			Package = LoadPackage(nullptr, *AssetData.PackageName.ToString(), LOAD_None);
-		}
-		if (Package == nullptr)
-		{
-			Entry->SetStringField(TEXT("error"), CortexErrorCodes::AssetNotFound);
-			Entry->SetStringField(TEXT("message"), FString::Printf(TEXT("Failed to load package: %s"), *AssetPath));
-			ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
-			continue;
-		}
+	// Dirty state first: an unloaded package cannot be dirty, so nothing but a forced save
+	// ever needs a synchronous load. Under dry_run no load happens at all (issue #224).
+	UPackage* Package = FindPackage(nullptr, *AssetData.PackageName.ToString());
+	const bool bWasDirty = Package != nullptr && Package->IsDirty();
 
-		const bool bWasDirty = Package->IsDirty();
+	// Refine the registry class name only when the package is already in memory: a loaded
+	// package answers GetAsset() with its existing object, no load happens (issue #224).
+	if (Package != nullptr)
+	{
+		if (UObject* LoadedAsset = AssetData.GetAsset())
+		{
+			Entry->SetStringField(TEXT("asset_type"), GetAssetTypeName(LoadedAsset));
+		}
+	}
+
+	if (bDryRun)
+	{
 		Entry->SetBoolField(TEXT("was_dirty"), bWasDirty);
-
-		if (bDryRun)
-		{
-			Entry->SetBoolField(TEXT("can_save"), bForce || bWasDirty);
-			ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
-			continue;
-		}
-
-		bool bSaved = true;
-		if (bForce || bWasDirty)
-		{
-			// World packages must save as .umap — the asset extension would create a
-			// shadow .uasset duplicate beside the tracked .umap.
-			const FString PackageFilename = FPackageName::LongPackageNameToFilename(
-				Package->GetName(),
-				Package->ContainsMap()
-					? FPackageName::GetMapPackageExtension()
-					: FPackageName::GetAssetPackageExtension()
-			);
-
-			FSavePackageArgs SaveArgs;
-			SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-			SaveArgs.SaveFlags = SAVE_NoError;
-
-			bSaved = UPackage::SavePackage(Package, Asset, *PackageFilename, SaveArgs);
-		}
-
-		Entry->SetBoolField(TEXT("saved"), bSaved);
-		if (!bSaved)
-		{
-			Entry->SetStringField(TEXT("error"), CortexErrorCodes::SaveFailed);
-			Entry->SetStringField(TEXT("message"), FString::Printf(TEXT("Failed to save: %s"), *AssetPath));
-		}
-
+		Entry->SetBoolField(TEXT("can_save"), bForce || bWasDirty);
 		ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
+		continue;
+	}
+
+	if (!bForce && !bWasDirty)
+	{
+		// Clean and not forced: nothing to save, no load required.
+		Entry->SetBoolField(TEXT("was_dirty"), bWasDirty);
+		Entry->SetBoolField(TEXT("saved"), true);
+		ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
+		continue;
+	}
+
+	// A save will happen: load now (first load for an unloaded package).
+	UObject* Asset = LoadAssetWithFallbacks(AssetData, AssetPath);
+	if (Asset != nullptr)
+	{
+		Entry->SetStringField(TEXT("asset_type"), GetAssetTypeName(Asset));
+	}
+	// Asset resolution above may already have loaded the package; re-check before loading again.
+	if (Package == nullptr)
+	{
+		Package = FindPackage(nullptr, *AssetData.PackageName.ToString());
+	}
+	if (Package == nullptr)
+	{
+		Package = LoadPackage(nullptr, *AssetData.PackageName.ToString(), LOAD_None);
+	}
+	if (Package == nullptr)
+	{
+		Entry->SetStringField(TEXT("error"), CortexErrorCodes::AssetNotFound);
+		Entry->SetStringField(TEXT("message"), FString::Printf(TEXT("Failed to load package: %s"), *AssetPath));
+		ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
+		continue;
+	}
+	Entry->SetBoolField(TEXT("was_dirty"), bWasDirty);
+
+	// World packages must save as .umap — the asset extension would create a
+	// shadow .uasset duplicate beside the tracked .umap.
+	const FString PackageFilename = FPackageName::LongPackageNameToFilename(
+		Package->GetName(),
+		Package->ContainsMap()
+			? FPackageName::GetMapPackageExtension()
+			: FPackageName::GetAssetPackageExtension()
+	);
+
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
+
+	const bool bSaved = UPackage::SavePackage(Package, Asset, *PackageFilename, SaveArgs);
+
+	Entry->SetBoolField(TEXT("saved"), bSaved);
+	if (!bSaved)
+	{
+		Entry->SetStringField(TEXT("error"), CortexErrorCodes::SaveFailed);
+		Entry->SetStringField(TEXT("message"), FString::Printf(TEXT("Failed to save: %s"), *AssetPath));
+	}
+
+	ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
 	}
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -777,7 +802,24 @@ FCortexCommandResult FCortexAssetOps::ReloadAsset(const TSharedPtr<FJsonObject>&
 		bool bWasDirty = false;
 		bool bWasOpen = false;
 		bool bHasDiskFile = false;
-		UPackage* Package = nullptr;
+		TWeakObjectPtr<UPackage> Package;
+		FString PackageName;
+
+		/**
+		 * A successful reload replaces the package object with one that finished loading and holds the asset.
+		 * A skipped reload keeps the original; a failed load can leave a different, incompletely loaded package.
+		 */
+		bool WasReplacedFromDisk() const
+		{
+			const UPackage* Current = FindPackage(nullptr, *PackageName);
+			if (Current == nullptr || Current == Package.Get()
+				|| !Current->HasAnyFlags(RF_WasLoaded) || !Current->IsFullyLoaded())
+			{
+				return false;
+			}
+			const UObject* ReloadedAsset = StaticFindObject(UObject::StaticClass(), nullptr, *AssetPath);
+			return ReloadedAsset != nullptr && ReloadedAsset->GetPackage() == Current;
+		}
 	};
 
 	TArray<FReloadInfo> ReloadInfos;
@@ -805,31 +847,52 @@ FCortexCommandResult FCortexAssetOps::ReloadAsset(const TSharedPtr<FJsonObject>&
 		}
 
 		Info.AssetType = GetAssetTypeName(Asset);
-		Info.Package = Asset->GetOutermost();
-		Info.bWasDirty = Info.Package != nullptr && Info.Package->IsDirty();
+		UPackage* Package = Asset->GetOutermost();
+		Info.Package = Package;
+		Info.PackageName = Package != nullptr ? Package->GetName() : FString();
+		Info.bWasDirty = Package != nullptr && Package->IsDirty();
 		Info.bWasOpen = AssetEditorSubsystem->FindEditorsForAsset(Asset).Num() > 0;
-		Info.bHasDiskFile = Info.Package != nullptr && FPackageName::DoesPackageExist(Info.Package->GetName());
+		Info.bHasDiskFile = Package != nullptr && FPackageName::DoesPackageExist(Package->GetName());
 
-		if (Info.bHasDiskFile && !bDryRun && Info.Package != nullptr)
+		if (Info.bHasDiskFile && !bDryRun)
 		{
 			if (Info.bWasOpen)
 			{
 				AssetEditorSubsystem->CloseAllEditorsForAsset(Asset);
 			}
-			PackagesToReload.AddUnique(Info.Package);
+			PackagesToReload.AddUnique(Package);
 		}
 
 		ReloadInfos.Add(Info);
 	}
 
-	// ReloadPackages returns a single bool for the entire batch — if one package
-	// fails, all are reported as failed. Individual failure tracking would require
-	// reloading packages one at a time.
-	bool bReloadSucceeded = true;
+	// UPackageTools::ReloadPackages reports success when any package reloaded, so each entry's
+	// outcome is read back per package afterwards.
+	TSharedPtr<FCortexAssetReloadObserver> ReloadObserver;
+	if (!bDryRun)
+	{
+		if (FCortexCoreModule* CoreModule = FModuleManager::GetModulePtr<FCortexCoreModule>(TEXT("CortexCore")))
+		{
+			ReloadObserver = CoreModule->CreateAssetReloadObserver();
+		}
+		if (ReloadObserver.IsValid())
+		{
+			TArray<FString> ReloadedAssetPaths;
+			for (const FReloadInfo& Info : ReloadInfos)
+			{
+				if (Info.bHasDiskFile && Info.Package.IsValid())
+				{
+					ReloadedAssetPaths.Add(Info.AssetPath);
+				}
+			}
+			ReloadObserver->CaptureBeforeReload(ReloadedAssetPaths);
+		}
+	}
+
 	if (!bDryRun && PackagesToReload.Num() > 0)
 	{
 		FText ReloadError;
-		bReloadSucceeded = UPackageTools::ReloadPackages(
+		UPackageTools::ReloadPackages(
 			PackagesToReload,
 			ReloadError,
 			EReloadPackagesInteractionMode::AssumePositive
@@ -871,9 +934,14 @@ FCortexCommandResult FCortexAssetOps::ReloadAsset(const TSharedPtr<FJsonObject>&
 			continue;
 		}
 
-		const bool bFailed = Info.Package == nullptr || !bReloadSucceeded;
+		const bool bFailed = !Info.WasReplacedFromDisk();
 		Entry->SetBoolField(TEXT("reloaded"), !bFailed);
 		Entry->SetBoolField(TEXT("discarded_changes"), Info.bWasDirty && !bFailed);
+		if (!bFailed)
+		{
+			// The in-memory state now comes from disk, so a failed-recovery block no longer applies.
+			Entry->SetBoolField(TEXT("block_cleared"), FCortexAssetMutationGuard::ClearPackage(Info.PackageName));
+		}
 
 		if (!bFailed && Info.bWasOpen)
 		{
@@ -893,16 +961,70 @@ FCortexCommandResult FCortexAssetOps::ReloadAsset(const TSharedPtr<FJsonObject>&
 		ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
 	}
 
+	FString EmbeddedInstruction;
+	if (ReloadObserver.IsValid())
+	{
+		const TSharedPtr<FJsonObject> Report = ReloadObserver->BuildAfterReloadReport();
+		const TArray<TSharedPtr<FJsonValue>>* Owners = nullptr;
+		if (Report.IsValid() && Report->TryGetArrayField(TEXT("owners"), Owners) && Owners != nullptr && !Owners->IsEmpty())
+		{
+			TMap<FString, TArray<TSharedPtr<FJsonValue>>> OwnersByReloadedAsset;
+			TArray<FString> OwnerPaths;
+			for (const TSharedPtr<FJsonValue>& Value : *Owners)
+			{
+				const TSharedPtr<FJsonObject> Owner = Value->AsObject();
+				FString ReloadedAsset;
+				FString OwnerPath;
+				if (!Owner.IsValid() || !Owner->TryGetStringField(TEXT("reloaded_asset"), ReloadedAsset))
+				{
+					continue;
+				}
+				OwnersByReloadedAsset.FindOrAdd(ReloadedAsset).Add(Value);
+				if (Owner->TryGetStringField(TEXT("asset_path"), OwnerPath))
+				{
+					OwnerPaths.AddUnique(OwnerPath);
+				}
+			}
+			for (const TSharedPtr<FJsonValue>& ResultValue : ResultsArray)
+			{
+				const TSharedPtr<FJsonObject> Entry = ResultValue->AsObject();
+				FString AssetPath;
+				if (!Entry.IsValid() || !Entry->TryGetStringField(TEXT("asset_path"), AssetPath))
+				{
+					continue;
+				}
+				if (const TArray<TSharedPtr<FJsonValue>>* AssetOwners = OwnersByReloadedAsset.Find(AssetPath))
+				{
+					Entry->SetArrayField(TEXT("embedded_owners"), *AssetOwners);
+				}
+			}
+			OwnerPaths.Sort();
+			EmbeddedInstruction = FString::Printf(
+				TEXT("Embedded widget instances of the reloaded asset are null in %s. Do not compile, save, or runtime-check "
+					"these Widget Blueprints; a fresh Editor process is required before they are usable again."),
+				*FString::Join(OwnerPaths, TEXT(", ")));
+		}
+	}
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetArrayField(TEXT("results"), ResultsArray);
 	Data->SetNumberField(TEXT("count"), ResultsArray.Num());
 	PromoteSingleResult(Data, ResultsArray);
+	if (!EmbeddedInstruction.IsEmpty())
+	{
+		Data->SetStringField(TEXT("embedded_instruction"), EmbeddedInstruction);
+	}
 	if (bDryRun)
 	{
 		Data->SetBoolField(TEXT("dry_run"), true);
 	}
 
-	return FCortexCommandRouter::Success(Data);
+	FCortexCommandResult Result = FCortexCommandRouter::Success(Data);
+	if (!EmbeddedInstruction.IsEmpty())
+	{
+		Result.Warnings.Add(EmbeddedInstruction);
+	}
+	return Result;
 #else
 	return FCortexCommandRouter::Error(CortexErrorCodes::EditorNotAvailable, TEXT("Editor not available"));
 #endif

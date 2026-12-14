@@ -2,13 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-_MCP_ROOT = Path(__file__).resolve().parents[4]
-if str(_MCP_ROOT) not in sys.path:
-    sys.path.insert(0, str(_MCP_ROOT))
-
 from tools.level.composites import register_level_composite_tools
 
 _LEVEL_DISAMBIG = (
@@ -40,9 +33,11 @@ def register_level_compose_tools(mcp, connection) -> None:
         operations: list[dict],
         stop_on_error: bool = False,
         save: bool = True,
+        dry_run: bool = False,
     ) -> str:
         return captured["level_batch"](
             operations=operations,
             stop_on_error=stop_on_error,
             save=save,
+            dry_run=dry_run,
         )

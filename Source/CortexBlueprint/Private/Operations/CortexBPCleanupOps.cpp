@@ -6,6 +6,7 @@
 #include "Operations/CortexBPReparentOps.h"
 #include "Operations/CortexBPSaveGameGuard.h"
 #include "Operations/CortexBPCommandParams.h"
+#include "Operations/CortexBPDirtyPackageReport.h"
 #include "Operations/CortexBPSCSDiagnostics.h"
 #include "CortexBlueprintModule.h"
 #include "CortexCommandRouter.h"
@@ -33,6 +34,8 @@
 #include "UObject/UnrealType.h"
 #include "Misc/PackageName.h"
 #include "ScopedTransaction.h"
+#include "AssetRegistry/IAssetRegistry.h"
+#include "UObject/GarbageCollection.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 namespace
@@ -40,6 +43,7 @@ namespace
 	TFunction<void(USCS_Node*, UBlueprint*)> GRemoveSCSComponentMidflightTestHook;
 	TFunction<void(UBlueprint*)> GRemoveSCSComponentPostCompileTestHook;
 	TFunction<void(UBlueprint*)> GRenameSCSComponentPostCompileTestHook;
+	TFunction<void(UBlueprint*)> GRecompileDependentsPostCompileTestHook;
 	TFunction<void(UBlueprint*)> GCleanupCdoDivergenceTestHook;
 }
 #endif
@@ -118,6 +122,7 @@ namespace
 
 		FSavePackageArgs SaveArgs;
 		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		SaveArgs.SaveFlags = SAVE_NoError;
 		if (!UPackage::SavePackage(Blueprint->GetPackage(), Blueprint, *PackageFilename, SaveArgs))
 		{
 			OutError = FString::Printf(
@@ -282,6 +287,61 @@ namespace
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 	}
 }
+// Registry-referencer union for recompile_dependents: hard-referencer packages of the target
+// Blueprint that are not in memory may hold unloaded class children. Loads each candidate once
+// and keeps only true class children (issue #224: dependents survive an editor restart).
+static void AppendRegistryDependentBlueprints(UBlueprint* TargetBlueprint, TArray<UBlueprint*>& InOutDependents)
+{
+	IAssetRegistry* AssetRegistry = IAssetRegistry::Get();
+	if (AssetRegistry == nullptr || TargetBlueprint == nullptr || TargetBlueprint->GeneratedClass == nullptr)
+	{
+		return;
+	}
+
+	const UE::AssetRegistry::FDependencyQuery Query(UE::AssetRegistry::EDependencyQuery::Hard);
+
+	TArray<FName> ReferencerNames;
+	if (!AssetRegistry->GetReferencers(
+		TargetBlueprint->GetOutermost()->GetFName(), ReferencerNames,
+		UE::AssetRegistry::EDependencyCategory::Package, Query))
+	{
+		return;
+	}
+
+	TSet<UBlueprint*> Known;
+	for (UBlueprint* Dependent : InOutDependents)
+	{
+		Known.Add(Dependent);
+	}
+
+	for (const FName ReferencerName : ReferencerNames)
+	{
+		// No package-level skip: loading one referencer can pull another referencer package into
+		// memory (child Blueprint imports its parent), and GetDependentBlueprints' snapshot is
+		// older than that. Deduplication happens on resolved Blueprint objects via `Known`.
+		FARFilter ReferencerFilter;
+		ReferencerFilter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
+		ReferencerFilter.bRecursiveClasses = true;
+		// PackageNames, not PackagePaths: a referencer package name is not a directory path.
+		ReferencerFilter.PackageNames.Add(ReferencerName);
+
+		TArray<FAssetData> ReferencerAssets;
+		AssetRegistry->GetAssets(ReferencerFilter, ReferencerAssets);
+		for (const FAssetData& AssetData : ReferencerAssets)
+		{
+			UBlueprint* Candidate = Cast<UBlueprint>(AssetData.GetAsset());
+			if (Candidate == nullptr || Known.Contains(Candidate))
+			{
+				continue;
+			}
+			if (Candidate->ParentClass != nullptr && Candidate->ParentClass->IsChildOf(TargetBlueprint->GeneratedClass))
+			{
+				Known.Add(Candidate);
+				InOutDependents.Add(Candidate);
+			}
+		}
+	}
+}
 
 // A named namespace keeps these helpers distinct inside a unity build (other Operations files define anonymous helpers of similar names).
 namespace CortexCleanupOps
@@ -383,6 +443,28 @@ namespace CortexCleanupOps
 		return nullptr;
 	}
 
+	/** The graphs remove_functions takes out: each named function graph and every graph nested in it. */
+	TSet<const UEdGraph*> CleanupGraphsRemovedBy(UBlueprint* Blueprint, const TArray<FString>& FunctionNames)
+	{
+		TSet<const UEdGraph*> Removed;
+		for (const FString& FunctionName : FunctionNames)
+		{
+			const UEdGraph* Graph = FunctionName.IsEmpty() ? nullptr : CleanupFindFunctionGraph(Blueprint, FunctionName);
+			if (Graph == nullptr)
+			{
+				continue;
+			}
+			Removed.Add(Graph);
+			TArray<UEdGraph*> Nested;
+			Graph->GetAllChildrenGraphs(Nested);
+			for (const UEdGraph* Child : Nested)
+			{
+				Removed.Add(Child);
+			}
+		}
+		return Removed;
+	}
+
 	/** The CDO value text of a compiled class in the editor's export format (bools are "True"/"False"). */
 	FString CleanupCdoText(const UClass* Class, const FName Name, bool& bOutValid)
 	{
@@ -456,7 +538,10 @@ namespace CortexCleanupOps
 		bool bRequested = false;
 		/** A native member of the new parent replaces it; the nodes keep resolving to the inherited member (E1). */
 		bool bAdoptedByEngine = false;
+		/** Nodes naming the variable that stay in the Blueprint once the call's function graphs are gone. */
 		TArray<FCortexMemberReference> References;
+		/** Nodes naming the variable inside a function graph the same call removes: they leave with the graph. */
+		TArray<FCortexMemberReference> RemovedGraphReferences;
 		FProperty* Native = nullptr;
 		FString BeforeValue;
 		bool bBeforeValid = false;
@@ -465,6 +550,20 @@ namespace CortexCleanupOps
 		/** The engine-renamed name, once the apply has seen it. */
 		FString ActualName;
 	};
+
+	/** Collects the nodes naming Item.Name, split by whether a graph removal in the same call takes them away. */
+	void CleanupCollectReferences(UBlueprint* Blueprint, FCleanupVariableWork& Item, const TSet<const UEdGraph*>& RemovedGraphs)
+	{
+		TArray<FCortexMemberReference> All;
+		FCortexGraphMemberReferences::FindVariableReferences(Blueprint, FName(*Item.Name), All);
+		for (FCortexMemberReference& Reference : All)
+		{
+			const UEdGraphNode* Node = CleanupFindNodeByGuid(Blueprint, Reference.NodeGuid);
+			const UEdGraph* NodeGraph = Node != nullptr ? Node->GetGraph() : nullptr;
+			const bool bLeavesWithGraph = NodeGraph != nullptr && RemovedGraphs.Contains(NodeGraph);
+			(bLeavesWithGraph ? Item.RemovedGraphReferences : Item.References).Add(MoveTemp(Reference));
+		}
+	}
 
 	struct FCleanupOutcome
 	{
@@ -476,6 +575,10 @@ namespace CortexCleanupOps
 		TArray<FString> RemovedFunctions;
 		TArray<TSharedPtr<FJsonValue>> RemovedNodes;
 		TArray<TSharedPtr<FJsonValue>> ReferencingNodes;
+		/** Per remove_variables entry (and every engine adoption): {name, requested, outcome, native_member?, engine_renamed_to?}. */
+		TArray<TSharedPtr<FJsonValue>> Variables;
+		/** Every reason an apply would be refused: {kind, error_code, subject, message}. Empty means the call can apply. */
+		TArray<TSharedPtr<FJsonValue>> Blockers;
 		TArray<TSharedPtr<FJsonValue>> Warnings;
 		TArray<TSharedPtr<FJsonValue>> SaveGameFindings;
 		TArray<FString> RequiredAcknowledgment;
@@ -498,6 +601,8 @@ namespace CortexCleanupOps
 			Data->SetArrayField(TEXT("removed_functions"), CleanupJsonStrings(RemovedFunctions));
 			Data->SetArrayField(TEXT("removed_nodes"), RemovedNodes);
 			Data->SetArrayField(TEXT("referencing_nodes"), ReferencingNodes);
+			Data->SetArrayField(TEXT("variables"), Variables);
+			Data->SetArrayField(TEXT("blockers"), Blockers);
 			Data->SetArrayField(TEXT("warnings"), Warnings);
 			Data->SetArrayField(TEXT("save_game_findings"), SaveGameFindings);
 			Data->SetArrayField(TEXT("required_acknowledgment"), CleanupJsonStrings(RequiredAcknowledgment));
@@ -642,6 +747,22 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 		}
 	}
 
+	// Function graphs this call removes: nodes inside them leave with the graph, so they neither block a variable
+	// removal nor need a node removal of their own.
+	const TSet<const UEdGraph*> GraphsRemovedByCall = CleanupGraphsRemovedBy(Blueprint, RemoveFunctions);
+
+	// A function this call removes is gone before the reparent compile, so a native-name clash with the new parent
+	// is not a blocker (issue 374): the planned removals are treated exactly like the variables listed below.
+	const auto IsListedFunctionKey = [&Blueprint, &GraphsRemovedByCall](const FString& Key)
+	{
+		if (!Key.StartsWith(TEXT("function:")))
+		{
+			return false;
+		}
+		const UEdGraph* Graph = CleanupFindFunctionGraph(Blueprint, Key.RightChop(9));
+		return Graph != nullptr && GraphsRemovedByCall.Contains(Graph);
+	};
+
 	TArray<FCleanupVariableWork> Work;
 	for (const FString& Name : RemoveVariables)
 	{
@@ -658,7 +779,7 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 		if (Item.bExists)
 		{
 			Item.VarGuid = Blueprint->NewVariables[Index].VarGuid;
-			FCortexGraphMemberReferences::FindVariableReferences(Blueprint, FName(*Name), Item.References);
+			CleanupCollectReferences(Blueprint, Item, GraphsRemovedByCall);
 			Item.BeforeValue = CleanupCdoText(Blueprint->GeneratedClass, FName(*Name), Item.bBeforeValid);
 		}
 		if (bReparent)
@@ -707,7 +828,7 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 		if (Item.bExists)
 		{
 			Item.VarGuid = Blueprint->NewVariables[Index].VarGuid;
-			FCortexGraphMemberReferences::FindVariableReferences(Blueprint, FName(*Name), Item.References);
+			CleanupCollectReferences(Blueprint, Item, GraphsRemovedByCall);
 			Item.BeforeValue = CleanupCdoText(Blueprint->GeneratedClass, FName(*Name), Item.bBeforeValid);
 		}
 		if (bReparent)
@@ -770,8 +891,10 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 	};
 	TArray<FString> RequiredCollisions = Plan.RequiredAcknowledgment;
 	RequiredCollisions.RemoveAll(IsListedVariableKey);
+	RequiredCollisions.RemoveAll(IsListedFunctionKey);
 	TArray<FString> Blocking = Plan.Blocking;
 	Blocking.RemoveAll(IsListedVariableKey);
+	Blocking.RemoveAll(IsListedFunctionKey);
 	Blocking = CleanupSortedUnique(Blocking);
 
 	// A full compile moves each variable's DefaultValue into the CDO and clears it, so a removed variable's value only
@@ -806,13 +929,20 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 	// The nodes each removal would affect, and the CDO values that must survive it.
 	for (const FCleanupVariableWork& Item : Work)
 	{
-		for (const FCortexMemberReference& Reference : Item.References)
+		const auto AddReferencingNode = [&Outcome, &Item](const FCortexMemberReference& Reference, const TCHAR* Resolution)
 		{
 			const TSharedRef<FJsonObject> NodeJson = FCortexGraphMemberReferences::ReferenceToJson(Reference);
 			NodeJson->SetStringField(TEXT("variable"), Item.Name);
-			NodeJson->SetStringField(TEXT("resolution"),
-				!Item.bExists ? TEXT("not_found") : Item.bAdoptedByEngine ? TEXT("preserved") : TEXT("removed"));
+			NodeJson->SetStringField(TEXT("resolution"), Resolution);
 			Outcome.ReferencingNodes.Add(MakeShared<FJsonValueObject>(NodeJson));
+		};
+		for (const FCortexMemberReference& Reference : Item.References)
+		{
+			AddReferencingNode(Reference, !Item.bExists ? TEXT("not_found") : Item.bAdoptedByEngine ? TEXT("preserved") : TEXT("removed"));
+		}
+		for (const FCortexMemberReference& Reference : Item.RemovedGraphReferences)
+		{
+			AddReferencingNode(Reference, TEXT("removed_with_function"));
 		}
 	}
 	// A dry run reports the pre-call values; the readback is completed with the post-compile values by the verify step.
@@ -838,26 +968,124 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 	Acknowledged.Append(AcknowledgedLosses);
 	Acknowledged = CleanupSortedUnique(Acknowledged);
 
+	// Every reason an apply would be refused, in the order the gates below check them. A dry run's can_apply is exactly
+	// "no blocker", and a refusal carries the same list, so a caller never has to infer a reason from side data.
+	{
+		const auto AddBlocker = [&Outcome](const TCHAR* Kind, const FString& ErrorCode, const FString& Subject, const FString& Message)
+		{
+			const TSharedRef<FJsonObject> Blocker = MakeShared<FJsonObject>();
+			Blocker->SetStringField(TEXT("kind"), Kind);
+			Blocker->SetStringField(TEXT("error_code"), ErrorCode);
+			Blocker->SetStringField(TEXT("subject"), Subject);
+			Blocker->SetStringField(TEXT("message"), Message);
+			Outcome.Blockers.Add(MakeShared<FJsonValueObject>(Blocker));
+		};
+		if (bReparent && Plan.bHasScsCollision && bCompile)
+		{
+			AddBlocker(TEXT("scs_collision"), CortexErrorCodes::NameCollision, FString(),
+				TEXT("An SCS component is named like a component of the new parent and would compile into a duplicate. "
+					"Clean up with compile:false and adopt the component with adopt_scs_into_native."));
+		}
+		for (const FString& Key : Blocking)
+		{
+			const FCortexBPReparentOps::FCollision* Collision = Plan.Collisions.FindByPredicate(
+				[&Key](const FCortexBPReparentOps::FCollision& Candidate) { return Candidate.Key() == Key; });
+			// An unverifiable variable is one the compiled class does not carry yet (a rename or an add without a compile).
+			const bool bNeedsCompile = Collision != nullptr && Collision->Resolution == TEXT("unverifiable");
+			AddBlocker(bNeedsCompile ? TEXT("compile_required") : TEXT("blocking_collision"), CortexErrorCodes::NameCollision, Key,
+				Collision != nullptr ? Collision->Detail : FString(TEXT("Blocking collision")));
+		}
+		for (const FCleanupVariableWork& Item : Work)
+		{
+			if (!bRemoveReferencingNodes && Item.bRequested && Item.bExists && !Item.bAdoptedByEngine && !Item.References.IsEmpty())
+			{
+				AddBlocker(TEXT("referenced_variable"), CortexErrorCodes::MemberReferenced, Item.Name,
+					FString::Printf(TEXT("Variable '%s' is referenced by %d node(s) outside the function graphs this call removes; "
+						"pass remove_referencing_nodes=true to remove them with the variable"), *Item.Name, Item.References.Num()));
+			}
+		}
+		for (const FString& Key : Outcome.RequiredAcknowledgment)
+		{
+			if (!Acknowledged.Contains(Key))
+			{
+				AddBlocker(TEXT("acknowledgment_missing"), CortexErrorCodes::PotentialDataLoss, Key,
+					FString::Printf(TEXT("Echo '%s' through %s to proceed"), *Key,
+						Key.StartsWith(TEXT("save_game:")) ? TEXT("acknowledged_losses") : TEXT("acknowledged_collisions")));
+			}
+		}
+		for (const FString& Key : Acknowledged)
+		{
+			if (!Outcome.RequiredAcknowledgment.Contains(Key))
+			{
+				AddBlocker(TEXT("acknowledgment_unexpected"), CortexErrorCodes::PotentialDataLoss, Key,
+					FString::Printf(TEXT("'%s' is not a required acknowledgment of this plan; the acknowledgments must equal required_acknowledgment exactly"), *Key));
+			}
+		}
+	}
+
+	// The per-variable outcomes the call plans; rebuilt after the apply so an engine rename is reported. Filled now so
+	// every refusal below (which appends the outcome without DescribeInto) carries them as well.
+	const auto RefreshVariables = [&Outcome, &Work]()
+	{
+		Outcome.Variables.Reset();
+		for (const FCleanupVariableWork& Item : Work)
+		{
+			const TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("name"), Item.Name);
+			Entry->SetBoolField(TEXT("requested"), Item.bRequested);
+			Entry->SetStringField(TEXT("outcome"),
+				!Item.bExists ? TEXT("not_found") : Item.bAdoptedByEngine ? TEXT("adopted_by_engine") : TEXT("removed"));
+			if (Item.bExists && Item.Native != nullptr)
+			{
+				Entry->SetStringField(TEXT("native_member"), FString::Printf(TEXT("%s::%s"), *Item.Native->GetOwnerClass()->GetName(), *Item.Name));
+			}
+			if (!Item.ActualName.IsEmpty() && !Item.ActualName.Equals(Item.Name))
+			{
+				Entry->SetStringField(TEXT("engine_renamed_to"), Item.ActualName);
+			}
+			Outcome.Variables.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+	};
+	RefreshVariables();
+
 	const auto DescribeInto = [&](const TSharedRef<FJsonObject>& Data)
 	{
+		RefreshVariables();
 		Outcome.AppendTo(Data);
 		if (bReparent)
 		{
 			const TSharedRef<FJsonObject> PlanJson = MakeShared<FJsonObject>();
 			Plan.AppendTo(PlanJson);
 			PlanJson->SetArrayField(TEXT("blocking"), CleanupJsonStrings(Blocking));
+			PlanJson->SetArrayField(TEXT("required_acknowledgment"), CleanupJsonStrings(RequiredCollisions));
 			Data->SetObjectField(TEXT("reparent_plan"), PlanJson);
 		}
 		Data->SetBoolField(TEXT("compiled"), bCompile);
 	};
 
+	const auto BuildRefusalDetails = [&]() -> TSharedRef<FJsonObject>
+	{
+		const TSharedRef<FJsonObject> Details = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> CombinedWarnings;
+		if (bReparent)
+		{
+			Plan.AppendTo(Details);
+			const TArray<TSharedPtr<FJsonValue>>* PlanWarnings = nullptr;
+			if (Details->TryGetArrayField(TEXT("warnings"), PlanWarnings) && PlanWarnings != nullptr)
+			{
+				CombinedWarnings.Append(*PlanWarnings);
+			}
+		}
+		Outcome.AppendTo(Details);
+		CombinedWarnings.Append(Outcome.Warnings);
+		Details->SetArrayField(TEXT("warnings"), CombinedWarnings);
+		Details->SetArrayField(TEXT("blocking"), CleanupJsonStrings(Blocking));
+		Details->SetBoolField(TEXT("reparented"), false);
+		return Details;
+	};
+
 	if (bDryRun)
 	{
-		const bool bReferencesBlocked = !bRemoveReferencingNodes && Work.ContainsByPredicate(
-			[](const FCleanupVariableWork& Item)
-			{
-				return Item.bRequested && Item.bExists && !Item.bAdoptedByEngine && !Item.References.IsEmpty();
-			});
 		FCortexBPGuardedRun::FSpec DrySpec;
 		DrySpec.OpName = TEXT("cleanup_migration");
 		DrySpec.Blueprint = Blueprint;
@@ -869,10 +1097,7 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 		{
 			DescribeInto(Result.Data.ToSharedRef());
 			Result.Data->SetBoolField(TEXT("reparented"), false);
-			Result.Data->SetBoolField(TEXT("can_apply"), Blocking.IsEmpty()
-				&& !(bReparent && Plan.bHasScsCollision && bCompile)
-				&& !bReferencesBlocked
-				&& Acknowledged == Outcome.RequiredAcknowledgment);
+			Result.Data->SetBoolField(TEXT("can_apply"), Outcome.Blockers.IsEmpty());
 			bool bDryDirty = false;
 			if (Result.Data->TryGetBoolField(TEXT("dirty_after"), bDryDirty))
 			{
@@ -885,10 +1110,7 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 	// An SCS node named like a component of the new parent would compile into a duplicate (mirrors reparent).
 	if (bReparent && Plan.bHasScsCollision && bCompile)
 	{
-		const TSharedRef<FJsonObject> Details = MakeShared<FJsonObject>();
-		Outcome.AppendTo(Details);
-		Plan.AppendTo(Details);
-		Details->SetBoolField(TEXT("reparented"), false);
+		const TSharedRef<FJsonObject> Details = BuildRefusalDetails();
 		return FCortexCommandRouter::Error(CortexErrorCodes::NameCollision,
 			TEXT("An SCS component is named like a component of the new parent and would compile into a duplicate. "
 				"Clean up with compile:false and adopt the component with adopt_scs_into_native."),
@@ -896,11 +1118,7 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 	}
 	if (!Blocking.IsEmpty())
 	{
-		const TSharedRef<FJsonObject> Details = MakeShared<FJsonObject>();
-		Outcome.AppendTo(Details);
-		Plan.AppendTo(Details);
-		Details->SetArrayField(TEXT("blocking"), CleanupJsonStrings(Blocking));
-		Details->SetBoolField(TEXT("reparented"), false);
+		const TSharedRef<FJsonObject> Details = BuildRefusalDetails();
 		return FCortexCommandRouter::Error(CortexErrorCodes::NameCollision,
 			FString::Printf(TEXT("Cannot clean up %s into %s: blocking collisions: %s (rename or remove them first)"),
 				*AssetPath, *NewParent->GetName(), *FString::Join(Blocking, TEXT(", "))),
@@ -919,11 +1137,8 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 		}
 		if (!Referencing.IsEmpty())
 		{
-			const TSharedRef<FJsonObject> Details = MakeShared<FJsonObject>();
-			Outcome.AppendTo(Details);
-			Plan.AppendTo(Details);
+			const TSharedRef<FJsonObject> Details = BuildRefusalDetails();
 			Details->SetArrayField(TEXT("referencing"), CleanupJsonStrings(Referencing));
-			Details->SetBoolField(TEXT("reparented"), false);
 			return FCortexCommandRouter::Error(CortexErrorCodes::MemberReferenced,
 				TEXT("Variables scheduled for removal are referenced by graph nodes; removing them would destroy those nodes. "
 					"Pass remove_referencing_nodes=true to remove the nodes with the variables."),
@@ -934,11 +1149,8 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 
 	if (Acknowledged != Outcome.RequiredAcknowledgment)
 	{
-		const TSharedRef<FJsonObject> Details = MakeShared<FJsonObject>();
-		Outcome.AppendTo(Details);
-		Plan.AppendTo(Details);
+		const TSharedRef<FJsonObject> Details = BuildRefusalDetails();
 		Details->SetArrayField(TEXT("acknowledged"), CleanupJsonStrings(Acknowledged));
-		Details->SetBoolField(TEXT("reparented"), false);
 		return FCortexCommandRouter::Error(CortexErrorCodes::PotentialDataLoss,
 			FString::Printf(TEXT("Cleaning up %s changes Blueprint state or SaveGame data. Echo required_acknowledgment through "
 				"acknowledged_collisions (variable:/scs: keys) and acknowledged_losses (save_game: keys) to proceed."),
@@ -956,11 +1168,11 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 	Spec.bSave = bSave;
 	Spec.Expected = Expected;
 
-	// Editor-parity sequence (BlueprintEditor.cpp, reparent): modify the Blueprint and its SCS nodes, remove the
-	// variables a native member replaces, assign the parent, refresh the nodes, then mark the sparse class data for
-	// conforming. Removing a variable before the parent assignment keeps its CDO value for the single compile (E4); an
-	// explicit removal happens afterwards by the GUID captured up front, because the engine renames a same-named
-	// incompatible variable at the skeleton rebuild (E1/E2, M5).
+	// Editor-parity sequence (BlueprintEditor.cpp, reparent): modify the Blueprint and its SCS nodes, remove the requested
+	// function graphs, remove the variables a native member replaces, assign the parent, refresh the nodes, then mark the
+	// sparse class data for conforming. Removing a variable before the parent assignment keeps its CDO value for the single
+	// compile (E4); an explicit removal happens afterwards by the GUID captured up front, because the engine renames a
+	// same-named incompatible variable at the skeleton rebuild (E1/E2, M5).
 	Spec.Apply = [&Work, &Outcome, &RemoveFunctions, NewParent, bReparent, bCompile, bRemoveReferencingNodes]
 		(UBlueprint* Target, FString& OutError)
 	{
@@ -980,8 +1192,27 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 			}
 		}
 
+		// The function graphs go first: a variable only they reference then has no node left to destroy.
+		for (const FString& FunctionName : RemoveFunctions)
+		{
+			if (FunctionName.IsEmpty())
+			{
+				continue;
+			}
+			UEdGraph* GraphToRemove = CleanupFindFunctionGraph(Target, FunctionName);
+			if (GraphToRemove == nullptr)
+			{
+				Outcome.Warnings.Add(MakeShared<FJsonValueString>(
+					FString::Printf(TEXT("Function '%s' not found, skipped"), *FunctionName)));
+				continue;
+			}
+			FBlueprintEditorUtils::RemoveGraph(Target, GraphToRemove);
+			Outcome.RemovedFunctions.Add(FunctionName);
+		}
+
 		// Every variable a native member replaces is removed before the parent assignment, exactly like the editor's
-		// reparent: the compiler would otherwise remove or rename it at the skeleton rebuild and log the collision.
+		// reparent: the compiler would otherwise remove or rename it at the skeleton rebuild and log the collision. These
+		// are adoptions, not removals: they are reported through adopted_by_engine, never removed_variables.
 		for (const FString& Name : Outcome.AdoptedByEngine)
 		{
 			const int32 Index = FBlueprintEditorUtils::FindNewVariableIndex(Target, FName(*Name));
@@ -990,13 +1221,6 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 				continue;
 			}
 			Target->NewVariables.RemoveAt(Index);
-			if (Work.ContainsByPredicate([&Name](const FCleanupVariableWork& Item)
-				{
-					return Item.bRequested && Item.Name == Name;
-				}))
-			{
-				Outcome.RemovedVariables.Add(Name);
-			}
 		}
 
 		if (bReparent)
@@ -1063,23 +1287,6 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 
 			Target->NewVariables.RemoveAt(Index);
 			Outcome.RemovedVariables.Add(Item.Name);
-		}
-
-		for (const FString& FunctionName : RemoveFunctions)
-		{
-			if (FunctionName.IsEmpty())
-			{
-				continue;
-			}
-			UEdGraph* GraphToRemove = CleanupFindFunctionGraph(Target, FunctionName);
-			if (GraphToRemove == nullptr)
-			{
-				Outcome.Warnings.Add(MakeShared<FJsonValueString>(
-					FString::Printf(TEXT("Function '%s' not found, skipped"), *FunctionName)));
-				continue;
-			}
-			FBlueprintEditorUtils::RemoveGraph(Target, GraphToRemove);
-			Outcome.RemovedFunctions.Add(FunctionName);
 		}
 
 		FBlueprintEditorUtils::MarkBlueprintAsModified(Target);
@@ -1165,6 +1372,15 @@ FCortexCommandResult FCortexBPCleanupOps::CleanupMigration(const TSharedPtr<FJso
 				if (!Item.bAdoptedByEngine && bRemoveReferencingNodes && bPresent)
 				{
 					OutError = FString::Printf(TEXT("Referencing node %s was not removed"),
+						*Reference.NodeGuid.ToString(EGuidFormats::DigitsWithHyphens));
+					return false;
+				}
+			}
+			for (const FCortexMemberReference& Reference : Item.RemovedGraphReferences)
+			{
+				if (CleanupFindNodeByGuid(Target, Reference.NodeGuid) != nullptr)
+				{
+					OutError = FString::Printf(TEXT("Node %s inside a removed function graph is still present"),
 						*Reference.NodeGuid.ToString(EGuidFormats::DigitsWithHyphens));
 					return false;
 				}
@@ -1308,6 +1524,10 @@ FCortexCommandResult FCortexBPCleanupOps::RecompileDependents(const TSharedPtr<F
 	TArray<UBlueprint*> DependentBlueprints;
 	FBlueprintEditorUtils::GetDependentBlueprints(TargetBlueprint, DependentBlueprints);
 
+	// GetDependentBlueprints only sees loaded Blueprints. Union with registry referencers so
+	// dependents saved on disk but unloaded (post-restart state) are still recompiled (issue #224).
+	AppendRegistryDependentBlueprints(TargetBlueprint, DependentBlueprints);
+
 	for (UBlueprint* DependentBlueprint : DependentBlueprints)
 	{
 		if (!IsValid(DependentBlueprint))
@@ -1327,6 +1547,9 @@ FCortexCommandResult FCortexBPCleanupOps::RecompileDependents(const TSharedPtr<F
 		}
 	}
 
+	// The dependents are compiled with SkipSave, so their packages stay dirty. Snapshot before the transaction
+	// and publish exactly the packages that became dirty; a package already dirty is not attributed to this run.
+	const FCortexBPDirtyPackageReport DirtyPackages;
 	FScopedTransaction Transaction(FText::FromString(
 		FString::Printf(TEXT("Cortex: Recompile Dependents of %s"), *TargetBlueprint->GetName())
 	));
@@ -1343,7 +1566,16 @@ FCortexCommandResult FCortexBPCleanupOps::RecompileDependents(const TSharedPtr<F
 		}
 
 		FBlueprintEditorUtils::RefreshAllNodes(DependentBlueprint);
-		FKismetEditorUtilities::CompileBlueprint(DependentBlueprint);
+		// SkipGarbageCollection per dependent; one pass after the loop (issue #224), matching
+		// compile_all's pattern.
+		FKismetEditorUtilities::CompileBlueprint(
+			DependentBlueprint, EBlueprintCompileOptions::SkipSave | EBlueprintCompileOptions::SkipGarbageCollection);
+#if WITH_DEV_AUTOMATION_TESTS
+		if (GRecompileDependentsPostCompileTestHook)
+		{
+			GRecompileDependentsPostCompileTestHook(DependentBlueprint);
+		}
+#endif
 
 		const bool bCompiled =
 			DependentBlueprint->Status == BS_UpToDate ||
@@ -1362,12 +1594,35 @@ FCortexCommandResult FCortexBPCleanupOps::RecompileDependents(const TSharedPtr<F
 		Entry->SetArrayField(TEXT("errors"), Errors);
 		ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
 	}
+	if (DependentBlueprints.Num() > 0)
+	{
+		// One garbage collection pass for the whole run (issue #224).
+		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	}
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
 	Data->SetStringField(TEXT("asset_path"), AssetPath);
 	Data->SetNumberField(TEXT("dependent_count"), DependentBlueprints.Num());
 	Data->SetNumberField(TEXT("recompiled_count"), SuccessCount);
 	Data->SetArrayField(TEXT("results"), ResultsArray);
+	Data->SetArrayField(TEXT("dirty_packages"), CleanupJsonStrings(DirtyPackages.GetNewlyDirtyPackageNames()));
+
+	// Honest failure: a dependent that did not compile fails the command instead of a
+	// success envelope with an all-error results array (issue #224).
+	if (SuccessCount != DependentBlueprints.Num())
+	{
+		TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+		Details->SetNumberField(TEXT("dependent_count"), DependentBlueprints.Num());
+		Details->SetNumberField(TEXT("recompiled_count"), SuccessCount);
+		Details->SetArrayField(TEXT("results"), ResultsArray);
+		Details->SetArrayField(TEXT("dirty_packages"), CleanupJsonStrings(DirtyPackages.GetNewlyDirtyPackageNames()));
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::CompileFailed,
+			FString::Printf(
+				TEXT("Recompile dependents of %s: %d of %d dependents failed to compile"),
+				*AssetPath, DependentBlueprints.Num() - SuccessCount, DependentBlueprints.Num()),
+			Details);
+	}
 
 	return FCortexCommandRouter::Success(Data);
 }
@@ -1576,7 +1831,7 @@ FCortexCommandResult FCortexBPCleanupOps::RenameSCSComponent(const TSharedPtr<FJ
 	TArray<TSharedPtr<FJsonValue>> DependentBlueprintEntries;
 	if (bCompile)
 	{
-		FKismetEditorUtilities::CompileBlueprint(BP);
+		FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave);
 #if WITH_DEV_AUTOMATION_TESTS
 		if (GRenameSCSComponentPostCompileTestHook)
 		{
@@ -1611,7 +1866,9 @@ FCortexCommandResult FCortexBPCleanupOps::RenameSCSComponent(const TSharedPtr<FJ
 			}
 
 			DependentBP->Modify();
-			FKismetEditorUtilities::CompileBlueprint(DependentBP);
+			// Deferred garbage collection; one pass after the dependent loop (issue #224).
+			FKismetEditorUtilities::CompileBlueprint(
+				DependentBP, EBlueprintCompileOptions::SkipSave | EBlueprintCompileOptions::SkipGarbageCollection);
 #if WITH_DEV_AUTOMATION_TESTS
 			if (GRenameSCSComponentPostCompileTestHook)
 			{
@@ -1634,6 +1891,11 @@ FCortexCommandResult FCortexBPCleanupOps::RenameSCSComponent(const TSharedPtr<FJ
 						TEXT("Dependent Blueprint compile failed after SCS rename: %s"),
 						*DependentBP->GetPathName()));
 			}
+		}
+		if (DependentBlueprints.Num() > 0)
+		{
+			// One garbage collection pass after the dependent compiles (issue #224).
+			CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 		}
 	}
 
@@ -1863,7 +2125,7 @@ FCortexCommandResult FCortexBPCleanupOps::RemoveSCSComponent(const TSharedPtr<FJ
 
 	if (bCompile)
 	{
-		FKismetEditorUtilities::CompileBlueprint(BP);
+		FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave);
 #if WITH_DEV_AUTOMATION_TESTS
 		if (GRemoveSCSComponentPostCompileTestHook)
 		{
@@ -1901,6 +2163,7 @@ FCortexCommandResult FCortexBPCleanupOps::RemoveSCSComponent(const TSharedPtr<FJ
 		{
 			FSavePackageArgs SaveArgs;
 			SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+			SaveArgs.SaveFlags = SAVE_NoError;
 			const bool bSaved = UPackage::SavePackage(BP->GetPackage(), BP, *PackageFilename, SaveArgs);
 			if (!bSaved)
 			{
@@ -1948,6 +2211,10 @@ void FCortexBPCleanupOps::SetRenameSCSComponentPostCompileTestHook(TFunction<voi
 void FCortexBPCleanupOps::SetCdoDivergenceTestHook(TFunction<void(UBlueprint*)> InHook)
 {
 	GCleanupCdoDivergenceTestHook = MoveTemp(InHook);
+}
+void FCortexBPCleanupOps::SetRecompileDependentsPostCompileTestHook(TFunction<void(UBlueprint*)> InHook)
+{
+	GRecompileDependentsPostCompileTestHook = MoveTemp(InHook);
 }
 
 #endif

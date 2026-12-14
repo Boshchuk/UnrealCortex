@@ -6,7 +6,9 @@
 #include "CortexBatchMutation.h"
 #include "CortexAssetFingerprint.h"
 #include "CortexAssetMutationGuard.h"
+#include "CortexSafeFileContract.h"
 #include "CortexUMGUtils.h"
+#include "CortexSerializer.h"
 #include "WidgetBlueprint.h"
 #include "WidgetBlueprintEditorUtils.h"
 #include "WidgetBlueprintOperationUtils.h"
@@ -16,6 +18,7 @@
 #include "Blueprint/WidgetTree.h"
 #include "Components/Widget.h"
 #include "Components/PanelWidget.h"
+#include "Components/PanelSlot.h"
 #include "Components/CanvasPanel.h"
 #include "Components/VerticalBox.h"
 #include "Components/HorizontalBox.h"
@@ -183,13 +186,30 @@ UClass* FCortexUMGWidgetTreeOps::ResolveWidgetClass(const FString& ClassName)
         }
     }
 
-    // Tier 3: Widget Blueprint asset path resolution.
+    // Tier 3: Widget Blueprint asset path resolution (package path, object path or generated class path).
     if (ClassName.StartsWith(TEXT("/")) || ClassName.Contains(TEXT(".")))
     {
-        const FString PkgName = FPackageName::ObjectPathToPackageName(ClassName);
+        FString ObjectPath = ClassName;
+        if (!ObjectPath.Contains(TEXT(".")))
+        {
+            ObjectPath += TEXT(".") + FPackageName::GetShortName(ObjectPath);
+        }
+        const FString PkgName = FPackageName::ObjectPathToPackageName(ObjectPath);
         if (FindPackage(nullptr, *PkgName) || FPackageName::DoesPackageExist(PkgName))
         {
-            UObject* Obj = StaticLoadObject(UWidgetBlueprint::StaticClass(), nullptr, *ClassName);
+            UObject* Obj = FindObject<UObject>(nullptr, *ObjectPath);
+            if (Obj == nullptr)
+            {
+                // LOAD_NoWarn: a wrong object name or class path must not log a Failed to find object warning.
+                Obj = LoadObject<UObject>(nullptr, *ObjectPath, nullptr, LOAD_NoWarn);
+            }
+            if (UClass* WidgetClass = Cast<UClass>(Obj))
+            {
+                return WidgetClass->IsChildOf(UWidget::StaticClass())
+                    && !WidgetClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
+                    ? WidgetClass
+                    : nullptr;
+            }
             UWidgetBlueprint* WBP = Cast<UWidgetBlueprint>(Obj);
             if (WBP && WBP->GeneratedClass && WBP->GeneratedClass->IsChildOf(UUserWidget::StaticClass()))
             {
@@ -262,10 +282,171 @@ TSharedPtr<FJsonObject> Vector2DToJson(const FVector2D& Vector)
     return Obj;
 }
 
+/** A slot property the Designer exposes and a caller may set through add_widget.slot. */
+bool IsEditableSlotProperty(const FProperty* Property)
+{
+    return Property != nullptr
+        && Property->HasAnyPropertyFlags(CPF_Edit)
+        && !Property->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_Deprecated);
+}
+
+/** Complete editable-property snapshot keyed by reflected name; accepted verbatim by add_widget.slot. */
+TSharedPtr<FJsonObject> SlotPropertiesToJson(const UPanelSlot* Slot)
+{
+    TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
+    if (!Slot)
+    {
+        return Obj;
+    }
+    for (TFieldIterator<FProperty> It(Slot->GetClass()); It; ++It)
+    {
+        if (!IsEditableSlotProperty(*It))
+        {
+            continue;
+        }
+        Obj->SetField(It->GetName(), FCortexSerializer::PropertyToJson(*It, It->ContainerPtrToValuePtr<void>(Slot)));
+    }
+    return Obj;
+}
+
+void AppendSlotPropertyNames(const UClass* SlotClass, TArray<FString>& OutNames)
+{
+    if (!SlotClass)
+    {
+        return;
+    }
+    for (TFieldIterator<FProperty> It(SlotClass); It; ++It)
+    {
+        if (IsEditableSlotProperty(*It))
+        {
+            OutNames.Add(It->GetName());
+        }
+    }
+}
+
+/**
+ * Writes one slot property through the shared serializer. A string that is not a declared enum entry
+ * is retried with the enum's common entry prefix, so the Designer vocabulary the caller sees
+ * (`Fill`) works next to the declared (`HAlign_Fill`) form.
+ */
+bool JsonToSlotProperty(const TSharedPtr<FJsonValue>& JsonValue, const FProperty* Property, void* ValuePtr,
+    UObject* Outer, TArray<FString>& OutWarnings)
+{
+    TArray<FString> LocalWarnings;
+    if (FCortexSerializer::JsonToProperty(JsonValue, Property, ValuePtr, Outer, LocalWarnings))
+    {
+        OutWarnings.Append(LocalWarnings);
+        return true;
+    }
+
+    if (JsonValue.IsValid() && JsonValue->Type == EJson::String)
+    {
+        const UEnum* Enum = nullptr;
+        if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Property))
+        {
+            Enum = EnumProp->GetEnum();
+        }
+        else if (const FByteProperty* ByteProp = CastField<FByteProperty>(Property))
+        {
+            Enum = ByteProp->GetIntPropertyEnum();
+        }
+
+        FString Input;
+        JsonValue->TryGetString(Input);
+        if (Enum && !Input.IsEmpty() && Enum->NumEnums() > 0)
+        {
+            const FString FirstEntry = Enum->GetNameStringByIndex(0);
+            int32 Underscore = INDEX_NONE;
+            if (FirstEntry.FindLastChar(TEXT('_'), Underscore))
+            {
+                const FString Prefix = FirstEntry.Left(Underscore + 1);
+                if (!Prefix.IsEmpty() && !Input.StartsWith(Prefix))
+                {
+                    TArray<FString> RetryWarnings;
+                    if (FCortexSerializer::JsonToProperty(
+                            MakeShared<FJsonValueString>(Prefix + Input), Property, ValuePtr, Outer, RetryWarnings))
+                    {
+                        OutWarnings.Append(RetryWarnings);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    OutWarnings.Append(LocalWarnings);
+    return false;
+}
+
+enum class ESlotPropertyApply : uint8
+{
+    Applied,
+    UnknownProperty,
+    InvalidValue
+};
+
+/** Applies an add_widget.slot map; an unknown key or a value the property refuses stops the walk. */
+ESlotPropertyApply ApplySlotProperties(UPanelSlot* Slot, const TSharedPtr<FJsonObject>& Properties,
+    TArray<FString>& OutWarnings, FString& OutError)
+{
+    if (!Slot || !Properties.IsValid())
+    {
+        return ESlotPropertyApply::Applied;
+    }
+
+    for (const auto& Pair : Properties->Values)
+    {
+        const FString Key = CortexEngineCompat::JsonKeyToString(Pair.Key);
+        FProperty* Property = nullptr;
+        void* ValuePtr = nullptr;
+        if (!FCortexPropertyUtils::ResolvePropertyPath(Slot, Key, Property, ValuePtr)
+            || !IsEditableSlotProperty(Property))
+        {
+            TArray<FString> Accepted;
+            AppendSlotPropertyNames(Slot->GetClass(), Accepted);
+            OutError = FString::Printf(TEXT("Unknown slot property '%s' on %s. Accepted slot properties: %s"),
+                *Key, *Slot->GetClass()->GetName(), *FString::Join(Accepted, TEXT(", ")));
+            return ESlotPropertyApply::UnknownProperty;
+        }
+
+        TArray<FString> Warnings;
+        if (!JsonToSlotProperty(Pair.Value, Property, ValuePtr, Slot, Warnings))
+        {
+            OutError = FString::Printf(TEXT("Invalid value for slot property '%s': %s"), *Key,
+                Warnings.Num() > 0 ? *FString::Join(Warnings, TEXT("; "))
+                                   : TEXT("the value does not match the property type"));
+            OutWarnings.Append(Warnings);
+            return ESlotPropertyApply::InvalidValue;
+        }
+        OutWarnings.Append(Warnings);
+    }
+    return ESlotPropertyApply::Applied;
+}
+
+/** Validates the whole map on a throwaway slot of the parent's own class before any widget exists. */
+ESlotPropertyApply ValidateSlotProperties(UClass* SlotClass, const TSharedPtr<FJsonObject>& Properties,
+    FString& OutError)
+{
+    UPanelSlot* TempSlot = NewObject<UPanelSlot>(GetTransientPackage(), SlotClass);
+    TArray<FString> Warnings;
+    const ESlotPropertyApply Result = ApplySlotProperties(TempSlot, Properties, Warnings, OutError);
+    TempSlot->MarkAsGarbage();
+    return Result;
+}
+
+FCortexCommandResult SlotPropertyError(const ESlotPropertyApply Status, const FString& Error)
+{
+    return FCortexCommandRouter::Error(
+        Status == ESlotPropertyApply::UnknownProperty ? CortexErrorCodes::InvalidField
+                                                      : CortexErrorCodes::InvalidPropertyValue,
+        Error);
+}
+
 /**
  * Typed layout summary of a widget's slot, shared by get_tree and get_widget: `type` is the slot
  * class name, followed by the layout fields of the slot kinds with a dedicated summary (canvas,
- * horizontal/vertical box, overlay). Returns null for a widget without a slot (the root).
+ * horizontal/vertical box, overlay) plus the shared alignment/size properties every slot kind that
+ * declares them reports. Returns null for a widget without a slot (the root).
  */
 TSharedPtr<FJsonObject> BuildSlotSummaryJson(const UWidget* Widget)
 {
@@ -302,7 +483,238 @@ TSharedPtr<FJsonObject> BuildSlotSummaryJson(const UWidget* Widget)
     {
         SlotObj->SetObjectField(TEXT("padding"), MarginToJson(OverlaySlot->GetPadding()));
     }
+
+    // Shared slot properties are reflected instead of enumerated by slot kind, so a property added
+    // by the engine (or a project slot subclass) is reported without a Cortex change.
+    for (const TPair<const TCHAR*, const TCHAR*>& Shared : {
+             TPair<const TCHAR*, const TCHAR*>{ TEXT("HorizontalAlignment"), TEXT("horizontal_alignment") },
+             TPair<const TCHAR*, const TCHAR*>{ TEXT("VerticalAlignment"), TEXT("vertical_alignment") },
+             TPair<const TCHAR*, const TCHAR*>{ TEXT("Size"), TEXT("size") } })
+    {
+        const FProperty* Property = WidgetSlot->GetClass()->FindPropertyByName(Shared.Key);
+        if (IsEditableSlotProperty(Property))
+        {
+            SlotObj->SetField(Shared.Value,
+                FCortexSerializer::PropertyToJson(Property, Property->ContainerPtrToValuePtr<void>(WidgetSlot)));
+        }
+    }
     return SlotObj;
+}
+
+bool ContainsUnsupportedMemberProperty(const UStruct* Struct, TSet<const UStruct*>& Visited);
+
+bool IsUnsupportedMemberType(const FProperty* Prop, TSet<const UStruct*>& Visited)
+{
+    if (!Prop)
+    {
+        return false;
+    }
+    if (CastField<FDelegateProperty>(Prop) || CastField<FMulticastDelegateProperty>(Prop))
+    {
+        return true;
+    }
+    if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
+    {
+        if (ObjProp->PropertyClass && (ObjProp->PropertyClass->IsChildOf(UWidget::StaticClass())
+            || ObjProp->PropertyClass->IsChildOf(UPanelSlot::StaticClass())))
+        {
+            return true;
+        }
+    }
+    if (const FStructProperty* InnerStruct = CastField<FStructProperty>(Prop))
+    {
+        if (InnerStruct->Struct && InnerStruct->Struct->GetFName() == FName(TEXT("PointerToUberGraphFrame")))
+        {
+            return true;
+        }
+        return ContainsUnsupportedMemberProperty(InnerStruct->Struct, Visited);
+    }
+    if (const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
+    {
+        return IsUnsupportedMemberType(ArrayProp->Inner, Visited);
+    }
+    if (const FSetProperty* SetProp = CastField<FSetProperty>(Prop))
+    {
+        return IsUnsupportedMemberType(SetProp->ElementProp, Visited);
+    }
+    if (const FMapProperty* MapProp = CastField<FMapProperty>(Prop))
+    {
+        return IsUnsupportedMemberType(MapProp->KeyProp, Visited)
+            || IsUnsupportedMemberType(MapProp->ValueProp, Visited);
+    }
+    return false;
+}
+
+bool ContainsUnsupportedMemberProperty(const UStruct* Struct, TSet<const UStruct*>& Visited)
+{
+    if (!Struct || Visited.Contains(Struct))
+    {
+        return false;
+    }
+    Visited.Add(Struct);
+    for (TFieldIterator<FProperty> It(Struct); It; ++It)
+    {
+        if (IsUnsupportedMemberType(*It, Visited))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsCompactTreeStruct(const UScriptStruct* Struct)
+{
+    if (!Struct)
+    {
+        return false;
+    }
+    const FName StructName = Struct->GetFName();
+    return StructName == NAME_Vector2D
+        || StructName == FName(TEXT("Vector2f"))
+        || StructName == FName(TEXT("Margin"))
+        || StructName == NAME_LinearColor
+        || StructName == FName(TEXT("SlateColor"))
+        || StructName == FName(TEXT("Anchors"));
+}
+
+bool IsSupportedNonDefaultProperty(const FProperty* Property, const bool bCompactForTree)
+{
+    if (!Property)
+    {
+        return false;
+    }
+    if (CastField<FBoolProperty>(Property)
+        || CastField<FNumericProperty>(Property)
+        || CastField<FEnumProperty>(Property)
+        || CastField<FStrProperty>(Property)
+        || CastField<FNameProperty>(Property)
+        || CastField<FTextProperty>(Property))
+    {
+        return true;
+    }
+    if (const FStructProperty* StructProp = CastField<FStructProperty>(Property))
+    {
+        if (!StructProp->Struct || StructProp->Struct->GetFName() == FName(TEXT("PointerToUberGraphFrame")))
+        {
+            return false;
+        }
+        if (bCompactForTree)
+        {
+            return IsCompactTreeStruct(StructProp->Struct);
+        }
+        TSet<const UStruct*> Visited;
+        return !ContainsUnsupportedMemberProperty(StructProp->Struct, Visited);
+    }
+    return false;
+}
+
+/**
+ * Editable widget properties whose effective value differs from the widget class default, shared by
+ * get_widget and get_tree. Pairs same-owner `bOverride_<Name>` toggles with `<Name>` so cleared
+ * stale values are excluded and active zero-valued overrides are included.
+ */
+TSharedPtr<FJsonObject> BuildNonDefaultPropertiesJson(const UWidget* Widget, const bool bCompactForTree)
+{
+    if (!Widget || !Widget->GetClass())
+    {
+        return nullptr;
+    }
+    const UObject* CDO = Widget->GetClass()->GetDefaultObject();
+    if (!CDO)
+    {
+        return nullptr;
+    }
+
+    auto IsCandidateNonDefaultProp = [bCompactForTree](const FProperty* Prop) -> bool
+    {
+        if (!Prop || !Prop->HasAnyPropertyFlags(CPF_Edit)
+            || Prop->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient | CPF_Deprecated | CPF_DisableEditOnInstance))
+        {
+            return false;
+        }
+        const FName PropFName = Prop->GetFName();
+        if (PropFName == GET_MEMBER_NAME_CHECKED(UWidget, bIsVariable)
+            || PropFName == FName(TEXT("Slot"))
+            || PropFName == FName(TEXT("Slots")))
+        {
+            return false;
+        }
+        return IsSupportedNonDefaultProperty(Prop, bCompactForTree);
+    };
+
+    static const FString OverridePrefix(TEXT("bOverride_"));
+    TMap<const FProperty*, const FBoolProperty*> TargetToOverrideFlag;
+    TSet<const FProperty*> ConsumedOverrideFlags;
+
+    for (TFieldIterator<FProperty> It(Widget->GetClass()); It; ++It)
+    {
+        const FBoolProperty* BoolProp = CastField<FBoolProperty>(*It);
+        if (!BoolProp || !BoolProp->HasAnyPropertyFlags(CPF_Edit))
+        {
+            continue;
+        }
+        const FString PropName = BoolProp->GetName();
+        if (!PropName.StartsWith(OverridePrefix))
+        {
+            continue;
+        }
+        const FString TargetName = PropName.Mid(OverridePrefix.Len());
+        if (TargetName.IsEmpty())
+        {
+            continue;
+        }
+        if (const FProperty* TargetProp = Widget->GetClass()->FindPropertyByName(FName(*TargetName)))
+        {
+            if (TargetProp->GetOwnerStruct() == BoolProp->GetOwnerStruct()
+                && IsCandidateNonDefaultProp(TargetProp))
+            {
+                TargetToOverrideFlag.Add(TargetProp, BoolProp);
+                ConsumedOverrideFlags.Add(BoolProp);
+            }
+        }
+    }
+
+    TArray<const FProperty*> Admitted;
+    for (TFieldIterator<FProperty> It(Widget->GetClass()); It; ++It)
+    {
+        const FProperty* Prop = *It;
+        if (!Prop || ConsumedOverrideFlags.Contains(Prop) || !IsCandidateNonDefaultProp(Prop))
+        {
+            continue;
+        }
+
+        if (const FBoolProperty* const* OverrideFlagPtr = TargetToOverrideFlag.Find(Prop))
+        {
+            const bool bOverridden = (*OverrideFlagPtr)->GetPropertyValue_InContainer(Widget);
+            if (!bOverridden)
+            {
+                continue;
+            }
+        }
+        else if (Prop->Identical_InContainer(Widget, CDO))
+        {
+            continue;
+        }
+
+        Admitted.Add(Prop);
+    }
+
+    Admitted.Sort([](const FProperty& A, const FProperty& B)
+    {
+        return A.GetName().Compare(B.GetName(), ESearchCase::CaseSensitive) < 0;
+    });
+
+    TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
+    for (const FProperty* Prop : Admitted)
+    {
+        TSharedPtr<FJsonValue> Value =
+            FCortexSerializer::PropertyToJson(Prop, Prop->ContainerPtrToValuePtr<void>(Widget));
+        if (Value.IsValid())
+        {
+            Out->SetField(Prop->GetName(), Value);
+        }
+    }
+    return Out;
 }
 }
 
@@ -325,6 +737,11 @@ TSharedPtr<FJsonObject> FCortexUMGWidgetTreeOps::BuildWidgetTreeJson(
         if (TSharedPtr<FJsonObject> SlotJson = BuildSlotSummaryJson(Widget))
         {
             Obj->SetObjectField(TEXT("slot"), SlotJson);
+        }
+        if (TSharedPtr<FJsonObject> NonDefaults = BuildNonDefaultPropertiesJson(Widget, true);
+            NonDefaults.IsValid() && NonDefaults->Values.Num() > 0)
+        {
+            Obj->SetObjectField(TEXT("non_default_properties"), NonDefaults);
         }
 
         // WBP breadcrumb for nested user widgets.
@@ -380,7 +797,20 @@ TSharedPtr<FJsonObject> FCortexUMGWidgetTreeOps::BuildWidgetTreeJson(
         {
             --Budget.RemainingNodes;
         }
-        TSharedPtr<FJsonObject> ChildJson = BuildWidgetTreeJson(Panel->GetChildAt(Index), Depth + 1, Budget);
+        UWidget* ChildWidget = Panel->GetChildAt(Index);
+        if (ChildWidget == nullptr)
+        {
+            // A slot whose Content is null is still part of the tree: list it with a null marker instead of
+            // silently dropping it while child_count counts it.
+            TSharedPtr<FJsonObject> NullChild = MakeShared<FJsonObject>();
+            NullChild->SetField(TEXT("name"), MakeShared<FJsonValueNull>());
+            NullChild->SetBoolField(TEXT("null"), true);
+            NullChild->SetNumberField(TEXT("slot_index"), Index);
+            ChildArray.Add(MakeShared<FJsonValueObject>(NullChild));
+            ++Budget.ReturnedWidgets;
+            continue;
+        }
+        TSharedPtr<FJsonObject> ChildJson = BuildWidgetTreeJson(ChildWidget, Depth + 1, Budget);
         if (ChildJson.IsValid())
         {
             ChildArray.Add(MakeShared<FJsonValueObject>(ChildJson));
@@ -425,28 +855,19 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::AddWidget(const TSharedPtr<FJsonOb
             FString::Printf(TEXT("Unknown widget class: %s"), *WidgetClassName));
     }
 
-    if (CortexUMGUtils::WidgetNameExists(WBP->WidgetTree, Name))
+    if (CortexUMGUtils::WidgetNameExists(WBP->WidgetTree, Name)
+        || CortexUMGUtils::WidgetNameHeldByOtherClass(WBP->WidgetTree, Name, WidgetClass))
     {
         return FCortexCommandRouter::Error(
             CortexErrorCodes::WidgetNameExists,
             FString::Printf(TEXT("Widget name already exists: %s"), *Name));
     }
 
-    FScopedTransaction Transaction(FText::FromString(
-        FString::Printf(TEXT("Cortex: Add Widget %s"), *Name)));
-    WBP->Modify();
-
-    UWidget* NewWidget = WBP->WidgetTree->ConstructWidget<UWidget>(WidgetClass, FName(*Name));
-    if (!NewWidget)
-    {
-        return FCortexCommandRouter::Error(
-            CortexErrorCodes::InvalidWidgetClass,
-            FString::Printf(TEXT("Failed to construct widget of class: %s"), *WidgetClassName));
-    }
-
-    int32 SlotIndex = -1;
-    FString ActualParent;
-
+    // Validate the whole target before constructing: a constructed widget is outered to the tree and
+    // would keep its name even when the addition is then refused.
+    UPanelWidget* ParentPanel = nullptr;
+    int32 RequestedSlot = -1;
+    const bool bHasRequestedSlot = Params->TryGetNumberField(TEXT("slot_index"), RequestedSlot);
     if (ParentName.IsEmpty())
     {
         if (WBP->WidgetTree->RootWidget != nullptr)
@@ -455,13 +876,6 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::AddWidget(const TSharedPtr<FJsonOb
                 CortexErrorCodes::InvalidParent,
                 TEXT("Root widget already exists. Specify parent_name to add as child."));
         }
-        // Journal the tree before changing membership so undo/redo restores the root alongside the
-        // identity map (the engine's own add-widget path journals the tree the same way).
-        WBP->WidgetTree->SetFlags(RF_Transactional);
-        WBP->WidgetTree->Modify();
-        WBP->WidgetTree->RootWidget = NewWidget;
-        ActualParent = TEXT("");
-        SlotIndex = 0;
     }
     else
     {
@@ -473,40 +887,110 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::AddWidget(const TSharedPtr<FJsonOb
                 FString::Printf(TEXT("Parent widget not found: %s"), *ParentName));
         }
 
-        UPanelWidget* ParentPanel = Cast<UPanelWidget>(ParentWidget);
+        ParentPanel = Cast<UPanelWidget>(ParentWidget);
         if (!ParentPanel)
         {
             return FCortexCommandRouter::Error(
                 CortexErrorCodes::InvalidParent,
                 FString::Printf(TEXT("Parent '%s' is not a panel widget (cannot have children)"), *ParentName));
         }
+        if (!ParentPanel->CanAddMoreChildren())
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::InvalidParent,
+                FString::Printf(TEXT("Parent '%s' already holds its only child"), *ParentName));
+        }
+        if (bHasRequestedSlot && (RequestedSlot < 0 || RequestedSlot > ParentPanel->GetChildrenCount()))
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::InvalidSlotIndex,
+                FString::Printf(TEXT("Slot index %d out of range [0, %d]"),
+                    RequestedSlot, ParentPanel->GetChildrenCount()));
+        }
+    }
 
-        // Journal the tree and the parent panel before changing membership so undo/redo restores the
-        // child slot alongside the identity map (the engine's own add-widget path journals both).
-        WBP->WidgetTree->SetFlags(RF_Transactional);
-        WBP->WidgetTree->Modify();
+    // Slot layout is part of the same call. The whole map is validated against the parent's own slot
+    // class before a widget exists, so a typo cannot leave a half-added child behind.
+    TSharedPtr<FJsonObject> SlotProperties;
+    bool bHasSlotProperties = false;
+    if (Params->HasField(TEXT("slot")))
+    {
+        const TSharedPtr<FJsonObject>* SlotObject = nullptr;
+        if (!Params->TryGetObjectField(TEXT("slot"), SlotObject) || SlotObject == nullptr
+            || !SlotObject->IsValid())
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::InvalidField,
+                TEXT("slot must be an object of slot property values"));
+        }
+        SlotProperties = *SlotObject;
+        if (!ParentPanel)
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::InvalidField,
+                TEXT("slot properties require parent_name; the root widget has no panel slot"));
+        }
+        FString SlotError;
+        const ESlotPropertyApply SlotStatus =
+            ValidateSlotProperties(ParentPanel->GetSlotClass(), SlotProperties, SlotError);
+        if (SlotStatus != ESlotPropertyApply::Applied)
+        {
+            return SlotPropertyError(SlotStatus, SlotError);
+        }
+        bHasSlotProperties = true;
+    }
+
+    FScopedTransaction Transaction(FText::FromString(
+        FString::Printf(TEXT("Cortex: Add Widget %s"), *Name)));
+    WBP->Modify();
+    // Journal the tree (and the parent panel) before changing membership so undo/redo restores the
+    // child slot alongside the identity map (the engine's own add-widget path journals both).
+    WBP->WidgetTree->SetFlags(RF_Transactional);
+    WBP->WidgetTree->Modify();
+    if (ParentPanel)
+    {
         ParentPanel->SetFlags(RF_Transactional);
         ParentPanel->Modify();
+    }
 
-        int32 RequestedSlot = -1;
-        if (Params->TryGetNumberField(TEXT("slot_index"), RequestedSlot))
+    UWidget* NewWidget = WBP->WidgetTree->ConstructWidget<UWidget>(WidgetClass, FName(*Name));
+    if (!NewWidget)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidWidgetClass,
+            FString::Printf(TEXT("Failed to construct widget of class: %s"), *WidgetClassName));
+    }
+
+    int32 SlotIndex = 0;
+    FString ActualParent;
+    if (!ParentPanel)
+    {
+        WBP->WidgetTree->RootWidget = NewWidget;
+    }
+    else
+    {
+        if (bHasRequestedSlot)
         {
-            if (RequestedSlot < 0 || RequestedSlot > ParentPanel->GetChildrenCount())
-            {
-                return FCortexCommandRouter::Error(
-                    CortexErrorCodes::InvalidSlotIndex,
-                    FString::Printf(TEXT("Slot index %d out of range [0, %d]"),
-                        RequestedSlot, ParentPanel->GetChildrenCount()));
-            }
             ParentPanel->InsertChildAt(RequestedSlot, NewWidget);
-            SlotIndex = RequestedSlot;
         }
         else
         {
             ParentPanel->AddChild(NewWidget);
-            SlotIndex = ParentPanel->GetChildrenCount() - 1;
         }
+        SlotIndex = ParentPanel->GetChildIndex(NewWidget);
         ActualParent = ParentName;
+    }
+
+    TArray<FString> SlotWarnings;
+    if (bHasSlotProperties && NewWidget->Slot)
+    {
+        FString SlotError;
+        const ESlotPropertyApply SlotStatus =
+            ApplySlotProperties(NewWidget->Slot, SlotProperties, SlotWarnings, SlotError);
+        if (SlotStatus != ESlotPropertyApply::Applied)
+        {
+            return SlotPropertyError(SlotStatus, SlotError);
+        }
     }
 
     // The addition is attached and validated, so seed an empty legacy identity map now, just before
@@ -530,9 +1014,25 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::AddWidget(const TSharedPtr<FJsonOb
     Data->SetStringField(TEXT("actual_name"), ActualName);
     Data->SetStringField(TEXT("class"), WidgetClassName);
     Data->SetStringField(TEXT("parent"), ActualParent);
-    Data->SetNumberField(TEXT("slot_index"), SlotIndex);
+    if (ParentPanel)
+    {
+        Data->SetNumberField(TEXT("slot_index"), SlotIndex);
+        if (const TSharedPtr<FJsonObject> SlotSummary = BuildSlotSummaryJson(NewWidget))
+        {
+            Data->SetObjectField(TEXT("slot"), SlotSummary);
+        }
+        Data->SetObjectField(TEXT("slot_properties"), SlotPropertiesToJson(NewWidget->Slot));
+    }
+    else
+    {
+        Data->SetField(TEXT("slot_index"), MakeShared<FJsonValueNull>());
+        Data->SetField(TEXT("slot"), MakeShared<FJsonValueNull>());
+        Data->SetField(TEXT("slot_properties"), MakeShared<FJsonValueNull>());
+    }
 
-    return FCortexCommandRouter::Success(Data);
+    FCortexCommandResult Result = FCortexCommandRouter::Success(Data);
+    Result.Warnings = MoveTemp(SlotWarnings);
+    return Result;
 }
 
 FCortexCommandResult FCortexUMGWidgetTreeOps::GetTree(const TSharedPtr<FJsonObject>& Params)
@@ -542,12 +1042,30 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::GetTree(const TSharedPtr<FJsonObje
     int32 MaxDepth = -1;
     int32 MaxNodes = -1;
     bool bNamesOnly = false;
+    // depth is the declared name; max_depth is accepted as the common alias when depth is absent.
+    const TCHAR* DepthField = (!Params->HasField(TEXT("depth")) && Params->HasField(TEXT("max_depth")))
+        ? TEXT("max_depth")
+        : TEXT("depth");
     FCortexCommandResult ParamError;
-    if (!ReadBoundedTreeIntParam(Params, TEXT("depth"), 0, MaxDepth, ParamError)
+    if (!ReadBoundedTreeIntParam(Params, DepthField, 0, MaxDepth, ParamError)
         || !ReadBoundedTreeIntParam(Params, TEXT("max_nodes"), 1, MaxNodes, ParamError)
         || !ReadBoundedTreeBoolParam(Params, TEXT("names_only"), bNamesOnly, ParamError))
     {
         return ParamError;
+    }
+
+    // An unusable out_path is refused before any asset work.
+    FString OutPath;
+    FCortexResolvedFilePath ResolvedOutPath;
+    const bool bFileOutput = Params->TryGetStringField(TEXT("out_path"), OutPath);
+    if (bFileOutput)
+    {
+        FString PathErrorCode;
+        FString PathErrorMessage;
+        if (!FCortexSafeFileContract::ResolveWritePath(OutPath, ResolvedOutPath, PathErrorCode, PathErrorMessage))
+        {
+            return FCortexCommandRouter::Error(PathErrorCode, PathErrorMessage);
+        }
     }
 
     FCortexCommandResult LoadError;
@@ -566,7 +1084,7 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::GetTree(const TSharedPtr<FJsonObje
     // The asset-wide tree total is a count-only traversal: it never expands widget properties, so it
     // stays exact even when the projected walk is cut.
     UWidget* RootWidget = WBP->WidgetTree ? WBP->WidgetTree->RootWidget : nullptr;
-    const int32 TotalWidgets = CortexUMGUtils::CountWidgets(RootWidget);
+    const int32 TotalWidgets = RootWidget ? CortexUMGUtils::CountWidgets(RootWidget) : 0;
 
     FTreeReadBudget Budget;
     Budget.MaxDepth = MaxDepth;
@@ -598,17 +1116,38 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::GetTree(const TSharedPtr<FJsonObje
             TEXT("max_nodes limit %d reached; remaining widgets omitted"), MaxNodes)));
     }
 
+    const bool bTreeComplete = !Budget.bDepthCut && !Budget.bNodeCut;
     Data->SetNumberField(TEXT("total_widgets"), TotalWidgets);
     Data->SetNumberField(TEXT("returned_widgets"), Budget.ReturnedWidgets);
-    Data->SetBoolField(TEXT("tree_complete"), !Budget.bDepthCut && !Budget.bNodeCut);
+    Data->SetBoolField(TEXT("tree_complete"), bTreeComplete);
     Data->SetArrayField(TEXT("reasons"), Reasons);
+    Data->SetObjectField(TEXT("fingerprint"), MakeWidgetBlueprintFingerprint(WBP).ToJson());
 
-    // The asset-owned binding inventory is appended by its own owner and is never shortened by the
-    // tree budget, so a combined read whose complete response exceeds the module's established
-    // bounded-response ceiling refuses explicitly instead of returning a partial payload that hides
-    // the inventory. The measured quantity is the model-facing compact JSON text this command
-    // actually ships (the transport's condensed writer), not a pretty-printed estimate of it.
-    if (Data->HasField(TEXT("property_binding_state")))
+    // The complete document, including the asset-wide binding inventory, goes to out_path with a
+    // compact summary; the file route is never shortened by the inline ceiling.
+    if (bFileOutput)
+    {
+        const FCortexJsonFileWriteResult WriteResult =
+            FCortexSafeFileContract::WriteJsonReportAtomic(ResolvedOutPath, Data.ToSharedRef());
+        if (!WriteResult.bWritten)
+        {
+            return FCortexCommandRouter::Error(
+                WriteResult.ErrorCode.IsEmpty() ? CortexErrorCodes::SaveFailed : WriteResult.ErrorCode,
+                WriteResult.ErrorMessage);
+        }
+        TSharedPtr<FJsonObject> Summary = MakeShared<FJsonObject>();
+        Summary->SetStringField(TEXT("asset_path"), AssetPath);
+        Summary->SetStringField(TEXT("out_path"), ResolvedOutPath.AbsolutePath);
+        Summary->SetNumberField(TEXT("total_widgets"), TotalWidgets);
+        Summary->SetNumberField(TEXT("returned_widgets"), Budget.ReturnedWidgets);
+        Summary->SetBoolField(TEXT("tree_complete"), bTreeComplete);
+        Summary->SetNumberField(TEXT("bytes"), static_cast<double>(WriteResult.BytesWritten));
+        return FCortexCommandRouter::Success(Summary);
+    }
+
+    // Enforce the module's bounded-response ceiling across every inline get_tree response so larger
+    // per-node payloads (non-default properties, slots, or property_binding_state) redirect cleanly
+    // to out_path rather than exceeding the inline MCP budget.
     {
         FString CompactText;
         const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
@@ -624,11 +1163,14 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::GetTree(const TSharedPtr<FJsonObje
             Bounded->SetNumberField(TEXT("returned_widgets"), Budget.ReturnedWidgets);
             Bounded->SetNumberField(TEXT("max_response_chars"),
                 CortexUMGAnimationTrackUtils::MaxDetailedResponseChars);
+            Bounded->SetStringField(TEXT("hint"),
+                Data->HasField(TEXT("property_binding_state"))
+                    ? TEXT("Pass out_path to write the complete tree, including the binding inventory, to a file.")
+                    : TEXT("Pass out_path to write the complete tree to a file, or narrow the read with depth/max_nodes/names_only."));
             return FCortexCommandRouter::Success(Bounded);
         }
     }
 
-    Data->SetObjectField(TEXT("fingerprint"), MakeWidgetBlueprintFingerprint(WBP).ToJson());
     return FCortexCommandRouter::Success(Data);
 }
 
@@ -652,19 +1194,52 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RemoveWidget(const TSharedPtr<FJso
             FString::Printf(TEXT("Widget not found: %s"), *WidgetName));
     }
 
-    const int32 ChildrenRemoved = CortexUMGUtils::CountWidgets(Widget) - 1;
+    TArray<UWidget*> Subtree;
+    Subtree.Add(Widget);
+    UWidgetTree::GetChildWidgets(Widget, Subtree);
+    // Count the widgets the engine actually removes; a null panel slot is not in the subtree.
+    const int32 ChildrenRemoved = Subtree.Num() - 1;
 
+    // The slot dies with the removal, so its place and layout are captured first; slot_properties is
+    // the same map add_widget.slot accepts, so a caller can restore the layout on another widget.
+    UPanelWidget* ParentPanel = Widget->GetParent();
+    const FString ParentName = ParentPanel ? ParentPanel->GetName() : FString();
+    const int32 SlotIndex = ParentPanel ? ParentPanel->GetChildIndex(Widget) : INDEX_NONE;
+    TSharedPtr<FJsonObject> RemovedSlotSummary = BuildSlotSummaryJson(Widget);
+    TSharedPtr<FJsonObject> RemovedSlotProperties =
+        Widget->Slot ? SlotPropertiesToJson(Widget->Slot) : nullptr;
+
+    // Mirrors FWidgetBlueprintEditorUtils::DeleteWidgets without its graph-node removal: journal every
+    // written object so undo restores membership, names and outers together.
     FScopedTransaction Transaction(FText::FromString(
         FString::Printf(TEXT("Cortex: Remove Widget %s"), *WidgetName)));
+    WBP->WidgetTree->SetFlags(RF_Transactional);
+    WBP->WidgetTree->Modify();
     WBP->Modify();
-
-    if (Widget == WBP->WidgetTree->RootWidget)
+    if (ParentPanel)
     {
-        WBP->WidgetTree->RootWidget = nullptr;
+        ParentPanel->SetFlags(RF_Transactional);
+        ParentPanel->Modify();
+        if (Widget->Slot)
+        {
+            Widget->Slot->SetFlags(RF_Transactional);
+            Widget->Slot->Modify();
+        }
     }
-    else if (UPanelWidget* Parent = Widget->GetParent())
+    for (UWidget* Removed : Subtree)
     {
-        Parent->RemoveChild(Widget);
+        Removed->SetFlags(RF_Transactional);
+        Removed->Modify();
+    }
+
+    WBP->WidgetTree->RemoveWidget(Widget);
+
+    // Move the removed subtree out of the tree so its names are free for later widgets.
+    for (UWidget* Removed : Subtree)
+    {
+        const FName RemovedName = Removed->GetFName();
+        Removed->Rename(nullptr, GetTransientPackage());
+        WBP->OnVariableRemoved(RemovedName);
     }
 
     FBlueprintEditorUtils::MarkBlueprintAsModified(WBP);
@@ -673,7 +1248,237 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RemoveWidget(const TSharedPtr<FJso
     Data->SetBoolField(TEXT("removed"), true);
     Data->SetStringField(TEXT("widget_name"), WidgetName);
     Data->SetNumberField(TEXT("children_removed"), ChildrenRemoved);
+    Data->SetStringField(TEXT("parent"), ParentName);
+    if (SlotIndex != INDEX_NONE)
+    {
+        Data->SetNumberField(TEXT("slot_index"), SlotIndex);
+    }
+    else
+    {
+        Data->SetField(TEXT("slot_index"), MakeShared<FJsonValueNull>());
+    }
+    if (RemovedSlotSummary.IsValid())
+    {
+        Data->SetObjectField(TEXT("slot"), RemovedSlotSummary);
+    }
+    else
+    {
+        Data->SetField(TEXT("slot"), MakeShared<FJsonValueNull>());
+    }
+    if (RemovedSlotProperties.IsValid())
+    {
+        Data->SetObjectField(TEXT("slot_properties"), RemovedSlotProperties);
+    }
+    else
+    {
+        Data->SetField(TEXT("slot_properties"), MakeShared<FJsonValueNull>());
+    }
     return FCortexCommandRouter::Success(Data);
+}
+
+FCortexCommandResult FCortexUMGWidgetTreeOps::ReplaceWidget(const TSharedPtr<FJsonObject>& Params)
+{
+    const FString AssetPath = Params->GetStringField(TEXT("asset_path"));
+    const FString WidgetName = Params->GetStringField(TEXT("widget_name"));
+    const FString WidgetClassName = Params->GetStringField(TEXT("widget_class"));
+
+    bool bKeepVariable = false;
+    const bool bHasKeepVariable = Params->HasField(TEXT("keep_variable"));
+    if (bHasKeepVariable
+        && (!Params->HasTypedField<EJson::Boolean>(TEXT("keep_variable"))
+            || !Params->TryGetBoolField(TEXT("keep_variable"), bKeepVariable)))
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidField, TEXT("keep_variable must be boolean"));
+    }
+
+    FCortexCommandResult LoadError;
+    UWidgetBlueprint* WBP = CortexUMGUtils::LoadWidgetBlueprint(AssetPath, LoadError);
+    if (!WBP)
+    {
+        return LoadError;
+    }
+
+    UWidget* OldWidget = CortexUMGUtils::FindWidgetByName(WBP->WidgetTree, WidgetName);
+    if (!OldWidget)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::WidgetNotFound,
+            FString::Printf(TEXT("Widget not found: %s"), *WidgetName));
+    }
+
+    // The replacement takes the old widget's own name (and casing). A different name is a separate,
+    // reference-rewriting operation: umg.rename_widget after the replacement.
+    const FString RequestedName = OldWidget->GetName();
+
+    UPanelWidget* ParentPanel = OldWidget->GetParent();
+    const bool bIsRoot = WBP->WidgetTree->RootWidget == OldWidget;
+    if (!ParentPanel && !bIsRoot)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidParent,
+            FString::Printf(TEXT("Widget '%s' is not attached to the widget tree"), *WidgetName));
+    }
+    const int32 OldIndex = ParentPanel ? ParentPanel->GetChildIndex(OldWidget) : INDEX_NONE;
+    if (ParentPanel && OldIndex == INDEX_NONE)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidParent,
+            FString::Printf(TEXT("Widget '%s' is not a child of its recorded parent"), *WidgetName));
+    }
+
+    // A subtree replacement would silently delete the children; the caller removes or reparents them first.
+    // GetChildWidgets follows named-slot content too, which a UUserWidget instance can host without being
+    // a panel.
+    TArray<UWidget*> ExistingChildren;
+    UWidgetTree::GetChildWidgets(OldWidget, ExistingChildren);
+    if (ExistingChildren.Num() > 0)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidOperation,
+            FString::Printf(TEXT("Widget '%s' has %d child widget(s); replace_widget replaces one leaf widget, not a subtree"),
+                *WidgetName, ExistingChildren.Num()));
+    }
+
+    UClass* WidgetClass = ResolveWidgetClass(WidgetClassName);
+    if (!WidgetClass)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidWidgetClass,
+            FString::Printf(TEXT("Unknown widget class: %s"), *WidgetClassName));
+    }
+
+    if (!bHasKeepVariable)
+    {
+        bKeepVariable = OldWidget->bIsVariable;
+    }
+    const FName OldName = OldWidget->GetFName();
+
+    FScopedTransaction Transaction(FText::FromString(
+        FString::Printf(TEXT("Cortex: Replace Widget %s"), *WidgetName)));
+    WBP->Modify();
+    // Seed the identity map while the old widget still exists, so the replacement inherits the
+    // source identities the compiler would have assigned.
+    CortexUMGUtils::InitializeLegacyIdentityMap(WBP);
+    WBP->WidgetTree->SetFlags(RF_Transactional);
+    WBP->WidgetTree->Modify();
+    if (ParentPanel)
+    {
+        ParentPanel->SetFlags(RF_Transactional);
+        ParentPanel->Modify();
+    }
+    OldWidget->SetFlags(RF_Transactional);
+    OldWidget->Modify();
+    if (OldWidget->Slot)
+    {
+        OldWidget->Slot->SetFlags(RF_Transactional);
+        OldWidget->Slot->Modify();
+    }
+
+    // The old widget still holds the name, so the replacement starts on a unique name and is renamed
+    // after the old object moves to the transient package (the engine Designer does the same).
+    const FName TemporaryName = MakeUniqueObjectName(WBP->WidgetTree, WidgetClass, FName(*RequestedName));
+    UWidget* NewWidget = WBP->WidgetTree->ConstructWidget<UWidget>(WidgetClass, TemporaryName);
+    if (!NewWidget)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidWidgetClass,
+            FString::Printf(TEXT("Failed to construct widget of class: %s"), *WidgetClassName));
+    }
+    NewWidget->SetFlags(RF_Transactional);
+    NewWidget->Modify();
+
+    // ReplaceChildAt keeps the existing UPanelSlot object, so every layout property survives by
+    // identity instead of being copied property by property.
+    bool bAttached = false;
+    if (ParentPanel)
+    {
+        bAttached = ParentPanel->ReplaceChildAt(OldIndex, NewWidget);
+    }
+    else
+    {
+        WBP->WidgetTree->RootWidget = NewWidget;
+        bAttached = true;
+    }
+    if (!bAttached)
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidParent,
+            FString::Printf(TEXT("Failed to replace widget '%s' in its parent"), *WidgetName));
+    }
+    OldWidget->Slot = nullptr;
+
+    const FName OldObjectName = OldName;
+    const FName TrashName = MakeUniqueObjectName(GetTransientPackage(), OldWidget->GetClass(),
+        *FString::Printf(TEXT("TRASH_%s"), *OldObjectName.ToString()));
+    OldWidget->Rename(*TrashName.ToString(), GetTransientPackage());
+    if (NewWidget->GetFName() != FName(*RequestedName))
+    {
+        if (!NewWidget->Rename(*RequestedName, WBP->WidgetTree))
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::InvalidOperation,
+                FString::Printf(TEXT("Failed to rename the replacement to its inherited name '%s'"), *RequestedName));
+        }
+    }
+
+    // Every source widget keeps an identity-map entry for the compiler, variable or not; keep_variable
+    // only controls the Blueprint variable flag. A missing entry would fail the compiler's GUID check.
+    const FName NewName = NewWidget->GetFName();
+    NewWidget->bIsVariable = bKeepVariable;
+    if (!WBP->WidgetVariableNameToGuidMap.Contains(NewName))
+    {
+        WBP->OnVariableAdded(NewName);
+    }
+
+    FBlueprintEditorUtils::MarkBlueprintAsModified(WBP);
+
+    // The name is unchanged, so Designer property bindings keep resolving by name; the class behind it
+    // changed, so a bound property the replacement does not expose would be pruned by the next compile.
+    TArray<FString> Warnings;
+    int32 BoundProperties = 0;
+    for (const FDelegateEditorBinding& Binding : WBP->Bindings)
+    {
+        if (Binding.ObjectName == OldName.ToString())
+        {
+            ++BoundProperties;
+        }
+    }
+    if (BoundProperties > 0)
+    {
+        Warnings.Add(FString::Printf(
+            TEXT("Widget '%s' has %d Designer property binding(s); verify the replacement class exposes the bound properties before compiling"),
+            *OldName.ToString(), BoundProperties));
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetBoolField(TEXT("replaced"), true);
+    Data->SetStringField(TEXT("widget_name"), WidgetName);
+    Data->SetStringField(TEXT("name"), RequestedName);
+    Data->SetStringField(TEXT("actual_name"), NewWidget->GetName());
+    Data->SetStringField(TEXT("class"), WidgetClassName);
+    Data->SetStringField(TEXT("parent"), ParentPanel ? ParentPanel->GetName() : FString());
+    Data->SetNumberField(TEXT("children_removed"), 0);
+    Data->SetBoolField(TEXT("is_variable"), NewWidget->bIsVariable);
+    if (ParentPanel)
+    {
+        Data->SetNumberField(TEXT("slot_index"), ParentPanel->GetChildIndex(NewWidget));
+        if (const TSharedPtr<FJsonObject> SlotSummary = BuildSlotSummaryJson(NewWidget))
+        {
+            Data->SetObjectField(TEXT("slot"), SlotSummary);
+        }
+        Data->SetObjectField(TEXT("slot_properties"), SlotPropertiesToJson(NewWidget->Slot));
+    }
+    else
+    {
+        Data->SetField(TEXT("slot_index"), MakeShared<FJsonValueNull>());
+        Data->SetField(TEXT("slot"), MakeShared<FJsonValueNull>());
+        Data->SetField(TEXT("slot_properties"), MakeShared<FJsonValueNull>());
+    }
+
+    FCortexCommandResult Result = FCortexCommandRouter::Success(Data);
+    Result.Warnings = MoveTemp(Warnings);
+    return Result;
 }
 
 FCortexCommandResult FCortexUMGWidgetTreeOps::Reparent(const TSharedPtr<FJsonObject>& Params)
@@ -713,33 +1518,64 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::Reparent(const TSharedPtr<FJsonObj
             FString::Printf(TEXT("New parent '%s' is not a panel widget"), *NewParentName));
     }
 
-    FString OldParentName;
-    if (UPanelWidget* OldParent = Widget->GetParent())
+    // A widget cannot move under itself or its own descendant: the tree would become a cycle.
+    for (const UWidget* Ancestor = NewParentWidget; Ancestor != nullptr; Ancestor = Ancestor->GetParent())
     {
-        OldParentName = OldParent->GetName();
+        if (Ancestor == Widget)
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::InvalidParent,
+                FString::Printf(TEXT("New parent '%s' is '%s' or one of its descendants"),
+                    *NewParentName, *WidgetName));
+        }
+    }
+
+    if (!NewParentPanel->CanAddMoreChildren())
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidParent,
+            FString::Printf(TEXT("New parent '%s' already holds its only child"), *NewParentName));
+    }
+
+    UPanelWidget* OldParent = Widget->GetParent();
+    const FString OldParentName = OldParent ? OldParent->GetName() : FString();
+
+    int32 RequestedSlot = -1;
+    const bool bHasRequestedSlot = Params->TryGetNumberField(TEXT("slot_index"), RequestedSlot);
+    // Moving within the same parent frees the widget's own slot first.
+    const int32 MaxSlot = NewParentPanel->GetChildrenCount() - (OldParent == NewParentPanel ? 1 : 0);
+    if (bHasRequestedSlot && (RequestedSlot < 0 || RequestedSlot > MaxSlot))
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidSlotIndex,
+            FString::Printf(TEXT("Slot index %d out of range [0, %d]"), RequestedSlot, MaxSlot));
     }
 
     FScopedTransaction Transaction(FText::FromString(
         FString::Printf(TEXT("Cortex: Reparent %s to %s"), *WidgetName, *NewParentName)));
     WBP->Modify();
-
-    if (UPanelWidget* OldParent = Widget->GetParent())
+    Widget->SetFlags(RF_Transactional);
+    Widget->Modify();
+    if (OldParent)
     {
-        OldParent->RemoveChild(Widget);
+        OldParent->SetFlags(RF_Transactional);
+        OldParent->Modify();
+        Widget->Slot->SetFlags(RF_Transactional);
+        Widget->Slot->Modify();
     }
+    NewParentPanel->SetFlags(RF_Transactional);
+    NewParentPanel->Modify();
 
-    int32 SlotIndex = -1;
-    int32 RequestedSlot = -1;
-    if (Params->TryGetNumberField(TEXT("slot_index"), RequestedSlot))
+    // AddChild detaches the widget from its old parent itself, after its own capacity check.
+    if (bHasRequestedSlot)
     {
         NewParentPanel->InsertChildAt(RequestedSlot, Widget);
-        SlotIndex = RequestedSlot;
     }
     else
     {
         NewParentPanel->AddChild(Widget);
-        SlotIndex = NewParentPanel->GetChildrenCount() - 1;
     }
+    const int32 SlotIndex = NewParentPanel->GetChildIndex(Widget);
 
     FBlueprintEditorUtils::MarkBlueprintAsModified(WBP);
 
@@ -854,6 +1690,10 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::GetWidget(const TSharedPtr<FJsonOb
         Data->SetField(TEXT("slot"), MakeShared<FJsonValueNull>());
     }
 
+    TSharedPtr<FJsonObject> NonDefaults = BuildNonDefaultPropertiesJson(Widget, false);
+    Data->SetObjectField(TEXT("non_default_properties"),
+        NonDefaults.IsValid() ? NonDefaults : MakeShared<FJsonObject>());
+
     return FCortexCommandRouter::Success(Data);
 }
 
@@ -911,16 +1751,48 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::DuplicateWidget(const TSharedPtr<F
             FString::Printf(TEXT("Widget not found: %s"), *WidgetName));
     }
 
-    if (CortexUMGUtils::WidgetNameExists(WBP->WidgetTree, NewName))
+    // The copy joins the source's parent, so a parentless root or a full single-child parent cannot
+    // take it; refuse before constructing anything.
+    UPanelWidget* Parent = SourceWidget->GetParent();
+    if (!Parent)
     {
         return FCortexCommandRouter::Error(
-            CortexErrorCodes::WidgetNameExists,
-            FString::Printf(TEXT("Widget name already exists: %s"), *NewName));
+            CortexErrorCodes::InvalidParent,
+            FString::Printf(TEXT("Widget '%s' has no parent panel to hold a duplicate"), *WidgetName));
+    }
+    if (!Parent->CanAddMoreChildren())
+    {
+        return FCortexCommandRouter::Error(
+            CortexErrorCodes::InvalidParent,
+            FString::Printf(TEXT("Parent '%s' already holds its only child"), *Parent->GetName()));
+    }
+
+    // Every planned copy name must be free, including the descendants' prefixed names.
+    TArray<UWidget*> SourceSubtree;
+    SourceSubtree.Add(SourceWidget);
+    UWidgetTree::GetChildWidgets(SourceWidget, SourceSubtree);
+    TSet<FName> SeenNames;
+    for (const UWidget* Source : SourceSubtree)
+    {
+        const FString PlannedName = Source == SourceWidget ? NewName : NamePrefix + Source->GetName();
+        bool bAlreadySeen = false;
+        SeenNames.Add(FName(*PlannedName), &bAlreadySeen);
+        if (bAlreadySeen || CortexUMGUtils::WidgetNameExists(WBP->WidgetTree, PlannedName)
+            || CortexUMGUtils::WidgetNameHeldByOtherClass(WBP->WidgetTree, PlannedName, Source->GetClass()))
+        {
+            return FCortexCommandRouter::Error(
+                CortexErrorCodes::WidgetNameExists,
+                FString::Printf(TEXT("Widget name already exists: %s"), *PlannedName));
+        }
     }
 
     FScopedTransaction Transaction(FText::FromString(
         FString::Printf(TEXT("Cortex: Duplicate Widget %s"), *WidgetName)));
     WBP->Modify();
+    WBP->WidgetTree->SetFlags(RF_Transactional);
+    WBP->WidgetTree->Modify();
+    Parent->SetFlags(RF_Transactional);
+    Parent->Modify();
 
     TSharedPtr<FJsonObject> NameMapping = MakeShared<FJsonObject>();
     int32 WidgetsCreated = 0;
@@ -969,10 +1841,7 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::DuplicateWidget(const TSharedPtr<F
             TEXT("Failed to duplicate widget"));
     }
 
-    if (UPanelWidget* Parent = SourceWidget->GetParent())
-    {
-        Parent->AddChild(DupRoot);
-    }
+    Parent->AddChild(DupRoot);
 
     FBlueprintEditorUtils::MarkBlueprintAsModified(WBP);
 
@@ -1052,6 +1921,10 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
         return FCortexCommandRouter::Error(CortexErrorCodes::WidgetNotFound, TEXT("Exact widget name to rename was not found"));
     const FString OldName = Widget->GetName();
     const bool bChanged = !OldName.Equals(NewName, ESearchCase::CaseSensitive);
+    // The engine rename (FWidgetBlueprintOperationUtils::RenameWidget) always sets the display label to the new
+    // name, replacing any custom hierarchy label; the label is editor data that no fingerprint hashes, so it is
+    // reported explicitly.
+    const FString DisplayLabelBefore = Widget->GetDisplayLabel();
 
     // Renaming away from a name that a native BindWidget property of the parent chain binds breaks the compile
     // for a required binding, and silently unbinds an optional one. VerifyWidgetRename only guards the target name.
@@ -1084,6 +1957,8 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
     TArray<FAssetPlan*> Modified;
     /** Planned dependents the rename must not change: verified unchanged after the engine rename. */
     TArray<FAssetPlan*> Unmodified;
+    /** Loaded dependents without references in asset scope, restored if the engine rename spuriously dirties them. */
+    TArray<FAssetPlan> AssetScopeUnmodified;
     TArray<FRenamedMember> Members;
     if (bChanged)
     {
@@ -1107,21 +1982,26 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
             for (UBlueprint* Dependent : Dependents)
             {
                 if (!Dependent || Dependent == WBP) continue;
-                TArray<UEdGraph*> Graphs;
-                Dependent->GetAllGraphs(Graphs);
-                for (UEdGraph* Graph : Graphs)
+                TArray<FReference> References;
+                ScanReferences(Dependent, ERole::Referencer, WBP, Members, References);
+                if (!References.IsEmpty())
                 {
-                    for (UEdGraphNode* Node : Graph->Nodes)
-                    {
-                        const UK2Node* K2Node = Cast<UK2Node>(Node);
-                        if (K2Node && Members.ContainsByPredicate([K2Node](const FRenamedMember& Member)
-                            { return K2Node->ReferencesVariable(Member.OldName, nullptr); }))
-                        {
-                            return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
-                                FString::Printf(TEXT("Widget rename would modify an unguarded dependent Blueprint: %s"), *Dependent->GetPathName()));
-                        }
-                    }
+                    return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+                        FString::Printf(TEXT("Widget rename would modify an unguarded dependent Blueprint: %s"), *Dependent->GetPathName()));
                 }
+                FAssetPlan UnmodifiedAsset;
+                UnmodifiedAsset.AssetPath = Dependent->GetPathName();
+                UnmodifiedAsset.Blueprint = Dependent;
+                UnmodifiedAsset.bWasDirty = Dependent->GetPackage()->IsDirty();
+                UnmodifiedAsset.OriginalStatus = static_cast<uint8>(Dependent->Status);
+                UnmodifiedAsset.Fingerprint = MakeObjectAssetFingerprint(Dependent).ToJson();
+                UnmodifiedAsset.VariableNodeSignature = ComputeVariableNodeSignature(Dependent);
+                UnmodifiedAsset.GeneratedClass = Dependent->GeneratedClass;
+                AssetScopeUnmodified.Add(MoveTemp(UnmodifiedAsset));
+            }
+            for (FAssetPlan& UnmodifiedAsset : AssetScopeUnmodified)
+            {
+                Unmodified.Add(&UnmodifiedAsset);
             }
         }
         // Case-only names cannot reliably change object identity through FName.
@@ -1233,6 +2113,10 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
             Data->SetStringField(TEXT("scope"), Scope);
             Data->SetBoolField(TEXT("dry_run"), true);
             Data->SetBoolField(TEXT("changed"), false);
+            // Predicted from the engine rename, which sets the label to the new name.
+            Data->SetStringField(TEXT("display_label_before"), DisplayLabelBefore);
+            Data->SetStringField(TEXT("display_label_after"), NewName);
+            Data->SetBoolField(TEXT("display_label_changed"), !DisplayLabelBefore.Equals(NewName, ESearchCase::CaseSensitive));
             Data->SetBoolField(TEXT("saved"), false);
             Data->SetBoolField(TEXT("skeleton_regenerated"), false);
             Data->SetObjectField(TEXT("plan"), PlanJson);
@@ -1335,6 +2219,25 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
             }
         }
 
+        // The engine rename marks any dependent with a same-named variable modified even when no node changed.
+        auto RestoreUnmodifiedIfUnchanged = [](const FAssetPlan& Asset) -> bool
+        {
+            UBlueprint* Dependent = Asset.Blueprint.Get();
+            if (Dependent == nullptr
+                || FCortexBatchMutation::FingerprintsMatch(MakeObjectAssetFingerprint(Dependent).ToJson(), Asset.Fingerprint))
+            {
+                return true;
+            }
+            if (ComputeVariableNodeSignature(Dependent) == Asset.VariableNodeSignature)
+            {
+                RestorePlannedStatus(Asset);
+                Dependent->GetPackage()->SetDirtyFlag(Asset.bWasDirty);
+            }
+            return FCortexBatchMutation::FingerprintsMatch(MakeObjectAssetFingerprint(Dependent).ToJson(), Asset.Fingerprint);
+        };
+
+        TArray<TSharedPtr<FJsonValue>> Remaining;
+        TArray<TSharedPtr<FJsonValue>> Unexpected;
         if (bDependents)
         {
             // The engine rename already visited every dependent it could find; this pass makes the
@@ -1349,7 +2252,6 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
             }
             InjectUnmodifiedDependentFaults(Plan.Dependents);
 
-            TArray<TSharedPtr<FJsonValue>> Remaining;
             auto Rescan = [&](const UBlueprint* Blueprint, ERole Role, const FString& Path)
             {
                 TArray<FReference> Survivors;
@@ -1373,128 +2275,119 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
             {
                 Rescan(Asset->Blueprint.Get(), Asset->Role, Asset->AssetPath);
             }
+        }
 
-            // A planned dependent without references must come out as planned. The engine rename can mark
-            // such a Blueprint modified without changing it (a same-named variable of its own); that is
-            // returned to the planned dirty flag and status, anything that actually changed fails the request.
-            TArray<TSharedPtr<FJsonValue>> Unexpected;
-            for (FAssetPlan* Asset : Unmodified)
+        // Any reference-free dependent must come out as planned. The engine rename can mark
+        // such a Blueprint modified without changing it (a same-named variable of its own); that is
+        // returned to the planned dirty flag and status, anything that actually changed fails the request.
+        for (FAssetPlan* Asset : Unmodified)
+        {
+            if (!RestoreUnmodifiedIfUnchanged(*Asset))
             {
-                UBlueprint* Dependent = Asset->Blueprint.Get();
-                if (Dependent == nullptr
-                    || FCortexBatchMutation::FingerprintsMatch(MakeObjectAssetFingerprint(Dependent).ToJson(), Asset->Fingerprint))
+                Unexpected.Add(MakeShared<FJsonValueString>(Asset->AssetPath));
+            }
+        }
+
+        if (!Remaining.IsEmpty() || !Unexpected.IsEmpty() || (bDependents && WBP->WidgetTree->FindWidget(OldFName) != nullptr))
+        {
+            // Close the request's own transaction scope, then apply that finished transaction backwards.
+            // Inside an outer transaction (a batch) nothing can be undone from here and the outer
+            // transaction must not be cancelled; the verification below then reports it truthfully.
+            if (bOwnsTransaction)
+            {
+                Transaction.Reset();
+                // Opening the transaction dropped any redo history and may have evicted old entries, so the
+                // queue length before it proves nothing: undo only the exact transaction recorded at open.
+                if (OurTransactionIndex != INDEX_NONE && GEditor->Trans != nullptr
+                    && GEditor->Trans->GetQueueLength() == OurTransactionIndex + 1
+                    && GEditor->Trans->GetUndoContext(/*bCheckWhetherUndoPossible=*/false).TransactionId == OurTransactionId
+                    && GEditor->UndoTransaction(/*bCanRedo=*/false))
                 {
-                    continue;
-                }
-                if (ComputeVariableNodeSignature(Dependent) == Asset->VariableNodeSignature)
-                {
-                    RestorePlannedStatus(*Asset);
-                    Dependent->GetPackage()->SetDirtyFlag(Asset->bWasDirty);
-                }
-                if (!FCortexBatchMutation::FingerprintsMatch(MakeObjectAssetFingerprint(Dependent).ToJson(), Asset->Fingerprint))
-                {
-                    Unexpected.Add(MakeShared<FJsonValueString>(Asset->AssetPath));
+                    // The undo restored the widget tree but not the compiled skeleton the rename regenerated.
+                    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WBP);
                 }
             }
 
-            if (!Remaining.IsEmpty() || !Unexpected.IsEmpty() || WBP->WidgetTree->FindWidget(OldFName) != nullptr)
+            // An asset is restored only when its content is verified back to the plan and its fingerprint
+            // (which includes the dirty flag) matches again; the original dirty flag is applied for that check.
+            TArray<TSharedPtr<FJsonValue>> Restored;
+            TArray<TSharedPtr<FJsonValue>> Blocked;
+            bool bAllRestored = true;
+            auto Settle = [&](UObject* Asset, const FString& Path, bool bContentRestored, bool bWasDirty,
+                const TSharedPtr<FJsonObject>& ExpectedFingerprint, TFunctionRef<TSharedPtr<FJsonObject>()> CurrentFingerprint)
             {
-                // Close the request's own transaction scope, then apply that finished transaction backwards.
-                // Inside an outer transaction (a batch) nothing can be undone from here and the outer
-                // transaction must not be cancelled; the verification below then reports it truthfully.
-                if (bOwnsTransaction)
+                UPackage* Package = Asset->GetPackage();
+                const bool bDirtyNow = Package->IsDirty();
+                bool bVerified = false;
+                if (bContentRestored)
                 {
-                    Transaction.Reset();
-                    // Opening the transaction dropped any redo history and may have evicted old entries, so the
-                    // queue length before it proves nothing: undo only the exact transaction recorded at open.
-                    if (OurTransactionIndex != INDEX_NONE && GEditor->Trans != nullptr
-                        && GEditor->Trans->GetQueueLength() == OurTransactionIndex + 1
-                        && GEditor->Trans->GetUndoContext(/*bCheckWhetherUndoPossible=*/false).TransactionId == OurTransactionId
-                        && GEditor->UndoTransaction(/*bCanRedo=*/false))
-                    {
-                        // The undo restored the widget tree but not the compiled skeleton the rename regenerated.
-                        FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WBP);
-                    }
-                }
-
-                // An asset is restored only when its content is verified back to the plan and its fingerprint
-                // (which includes the dirty flag) matches again; the original dirty flag is applied for that check.
-                TArray<TSharedPtr<FJsonValue>> Restored;
-                TArray<TSharedPtr<FJsonValue>> Blocked;
-                bool bAllRestored = true;
-                auto Settle = [&](UObject* Asset, const FString& Path, bool bContentRestored, bool bWasDirty,
-                    const TSharedPtr<FJsonObject>& ExpectedFingerprint, TFunctionRef<TSharedPtr<FJsonObject>()> CurrentFingerprint)
-                {
-                    UPackage* Package = Asset->GetPackage();
-                    const bool bDirtyNow = Package->IsDirty();
-                    bool bVerified = false;
-                    if (bContentRestored)
-                    {
-                        Package->SetDirtyFlag(bWasDirty);
-                        bVerified = FCortexBatchMutation::FingerprintsMatch(CurrentFingerprint(), ExpectedFingerprint);
-                        if (!bVerified)
-                        {
-                            Package->SetDirtyFlag(bDirtyNow);
-                        }
-                    }
+                    Package->SetDirtyFlag(bWasDirty);
+                    bVerified = FCortexBatchMutation::FingerprintsMatch(CurrentFingerprint(), ExpectedFingerprint);
                     if (!bVerified)
                     {
-                        bAllRestored = false;
-                        FCortexAssetMutationGuard::Block(Asset,
-                            TEXT("umg.rename_widget dependents rollback could not be verified; the asset may be partially renamed"));
-                        Blocked.Add(MakeShared<FJsonValueString>(Path));
-                    }
-                    TSharedPtr<FJsonObject> Json = MakeShared<FJsonObject>();
-                    Json->SetStringField(TEXT("asset_path"), Path);
-                    Json->SetBoolField(TEXT("fingerprint_restored"), bVerified);
-                    Restored.Add(MakeShared<FJsonValueObject>(Json));
-                };
-                Settle(WBP, WBP->GetPathName(),
-                    WBP->WidgetTree->FindWidget(OldFName) != nullptr && WBP->WidgetTree->FindWidget(NewFName) == nullptr,
-                    Before->GetBoolField(TEXT("is_dirty")), Before,
-                    [&]() { return MakeWidgetBlueprintFingerprint(WBP).ToJson(); });
-                for (FAssetPlan* Asset : Modified)
-                {
-                    if (UBlueprint* Dependent = Asset->Blueprint.Get())
-                    {
-                        TArray<FReference> Current;
-                        ScanReferences(Dependent, Asset->Role, WBP, Members, Current);
-                        const bool bContentRestored = Current.Num() == Asset->References.Num();
-                        if (bContentRestored)
-                        {
-                            RestorePlannedStatus(*Asset);
-                        }
-                        Settle(Dependent, Asset->AssetPath, bContentRestored, Asset->bWasDirty,
-                            Asset->Fingerprint, [&]() { return MakeObjectAssetFingerprint(Dependent).ToJson(); });
+                        Package->SetDirtyFlag(bDirtyNow);
                     }
                 }
-                for (FAssetPlan* Asset : Unmodified)
+                if (!bVerified)
                 {
-                    if (UBlueprint* Dependent = Asset->Blueprint.Get())
-                    {
-                        const bool bContentRestored = ComputeVariableNodeSignature(Dependent) == Asset->VariableNodeSignature;
-                        if (bContentRestored)
-                        {
-                            RestorePlannedStatus(*Asset);
-                        }
-                        Settle(Dependent, Asset->AssetPath, bContentRestored, Asset->bWasDirty,
-                            Asset->Fingerprint, [&]() { return MakeObjectAssetFingerprint(Dependent).ToJson(); });
-                    }
+                    bAllRestored = false;
+                    FCortexAssetMutationGuard::Block(Asset,
+                        TEXT("umg.rename_widget dependents rollback could not be verified; the asset may be partially renamed"));
+                    Blocked.Add(MakeShared<FJsonValueString>(Path));
                 }
-
-                TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
-                Details->SetArrayField(TEXT("remaining_references"), Remaining);
-                Details->SetArrayField(TEXT("unexpected_changes"), Unexpected);
-                Details->SetArrayField(TEXT("restored"), Restored);
-                Details->SetArrayField(TEXT("blocked"), Blocked);
-                Details->SetStringField(TEXT("rollback_status"), bAllRestored ? TEXT("restored") : TEXT("unverified"));
-                Details->SetObjectField(TEXT("plan"), PlanJson);
-                return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
-                    bAllRestored
-                        ? TEXT("Dependent rename left references to the old member or changed an unplanned Blueprint; the request was undone and verified")
-                        : TEXT("Dependent rename left references to the old member or changed an unplanned Blueprint, and the request could not be undone and verified; the affected assets are blocked"),
-                    Details);
+                TSharedPtr<FJsonObject> Json = MakeShared<FJsonObject>();
+                Json->SetStringField(TEXT("asset_path"), Path);
+                Json->SetBoolField(TEXT("fingerprint_restored"), bVerified);
+                Restored.Add(MakeShared<FJsonValueObject>(Json));
+            };
+            Settle(WBP, WBP->GetPathName(),
+                WBP->WidgetTree->FindWidget(OldFName) != nullptr && WBP->WidgetTree->FindWidget(NewFName) == nullptr,
+                Before->GetBoolField(TEXT("is_dirty")), Before,
+                [&]() { return MakeWidgetBlueprintFingerprint(WBP).ToJson(); });
+            for (FAssetPlan* Asset : Modified)
+            {
+                if (UBlueprint* Dependent = Asset->Blueprint.Get())
+                {
+                    TArray<FReference> Current;
+                    ScanReferences(Dependent, Asset->Role, WBP, Members, Current);
+                    const bool bContentRestored = Current.Num() == Asset->References.Num();
+                    if (bContentRestored)
+                    {
+                        RestorePlannedStatus(*Asset);
+                    }
+                    Settle(Dependent, Asset->AssetPath, bContentRestored, Asset->bWasDirty,
+                        Asset->Fingerprint, [&]() { return MakeObjectAssetFingerprint(Dependent).ToJson(); });
+                }
             }
+            for (FAssetPlan* Asset : Unmodified)
+            {
+                if (UBlueprint* Dependent = Asset->Blueprint.Get())
+                {
+                    const bool bContentRestored = ComputeVariableNodeSignature(Dependent) == Asset->VariableNodeSignature;
+                    if (bContentRestored)
+                    {
+                        RestorePlannedStatus(*Asset);
+                    }
+                    Settle(Dependent, Asset->AssetPath, bContentRestored, Asset->bWasDirty,
+                        Asset->Fingerprint, [&]() { return MakeObjectAssetFingerprint(Dependent).ToJson(); });
+                }
+            }
+
+            TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+            Details->SetArrayField(TEXT("remaining_references"), Remaining);
+            Details->SetArrayField(TEXT("unexpected_changes"), Unexpected);
+            Details->SetArrayField(TEXT("restored"), Restored);
+            Details->SetArrayField(TEXT("blocked"), Blocked);
+            Details->SetStringField(TEXT("rollback_status"), bAllRestored ? TEXT("restored") : TEXT("unverified"));
+            if (PlanJson.IsValid())
+            {
+                Details->SetObjectField(TEXT("plan"), PlanJson);
+            }
+            return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+                bAllRestored
+                    ? TEXT("Dependent rename left references to the old member or changed an unplanned Blueprint; the request was undone and verified")
+                    : TEXT("Dependent rename left references to the old member or changed an unplanned Blueprint, and the request could not be undone and verified; the affected assets are blocked"),
+                Details);
         }
     }
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -1502,6 +2395,10 @@ FCortexCommandResult FCortexUMGWidgetTreeOps::RenameWidget(const TSharedPtr<FJso
     Data->SetStringField(TEXT("old_name"), OldName);
     Data->SetStringField(TEXT("widget_name"), Widget->GetName());
     Data->SetBoolField(TEXT("changed"), bChanged);
+    const FString DisplayLabelAfter = Widget->GetDisplayLabel();
+    Data->SetStringField(TEXT("display_label_before"), DisplayLabelBefore);
+    Data->SetStringField(TEXT("display_label_after"), DisplayLabelAfter);
+    Data->SetBoolField(TEXT("display_label_changed"), !DisplayLabelBefore.Equals(DisplayLabelAfter, ESearchCase::CaseSensitive));
     Data->SetBoolField(TEXT("saved"), false);
     Data->SetBoolField(TEXT("skeleton_regenerated"), bChanged);
     Data->SetBoolField(TEXT("unbinds_optional_bindwidget"), bUnbindsOptionalBindWidget);

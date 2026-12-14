@@ -30,7 +30,19 @@ public class CortexEditor : ModuleRules
 			"PythonScriptPlugin",
 			"AssetRegistry",
 			"Kismet",
+			"GraphEditor",
+			// UBlueprintEditorSettings: the persisted Blueprint breakpoints (issue 351).
+			"BlueprintGraph",
 		});
+
+		if (Target.Platform == UnrealTargetPlatform.Mac)
+		{
+			PublicFrameworks.Add("CoreGraphics");
+		}
+		else if (Target.IsInPlatformGroup(UnrealPlatformGroup.Windows))
+		{
+			PublicSystemLibraries.Add("wtsapi32.lib");
+		}
 
 		// LiveCoding lives in Developer/Windows and only exists where Live Coding is supported, so an
 		// unconditional dependency would pull a Windows-only module into Linux and Mac editor builds.

@@ -87,13 +87,13 @@ FCortexCommandResult FCortexLevelLifecycleOps::CreateLevel(const TSharedPtr<FJso
 {
 	if (!Params.IsValid())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing params"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
 	}
 
 	FString Path;
 	if (!Params->TryGetStringField(TEXT("path"), Path) || Path.IsEmpty())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: path"));
 	}
 
 	FString ValidationError;
@@ -184,7 +184,7 @@ FCortexCommandResult FCortexLevelLifecycleOps::CreateLevel(const TSharedPtr<FJso
 		const bool bSaved = UEditorLoadingAndSavingUtils::SaveMap(NewWorld, Path);
 		if (!bSaved)
 		{
-			return FCortexCommandRouter::Error(CortexErrorCodes::SerializationError,
+			return FCortexCommandRouter::Error(CortexErrorCodes::SaveFailed,
 				FString::Printf(TEXT("Created level but failed to save to: %s"), *Path));
 		}
 
@@ -242,6 +242,7 @@ FCortexCommandResult FCortexLevelLifecycleOps::CreateLevel(const TSharedPtr<FJso
 			const FString FilePath = FPackageName::LongPackageNameToFilename(Path, FPackageName::GetMapPackageExtension());
 			FSavePackageArgs SaveArgs;
 			SaveArgs.TopLevelFlags = RF_Standalone;
+			SaveArgs.SaveFlags = SAVE_NoError;
 			const bool bSaved = UPackage::SavePackage(DestPackage, NewWorld, *FilePath, SaveArgs);
 
 			// Loaded template duplicates have no initialized world resources to tear down.
@@ -257,7 +258,7 @@ FCortexCommandResult FCortexLevelLifecycleOps::CreateLevel(const TSharedPtr<FJso
 
 			if (!bSaved)
 			{
-				return FCortexCommandRouter::Error(CortexErrorCodes::SerializationError,
+				return FCortexCommandRouter::Error(CortexErrorCodes::SaveFailed,
 					FString::Printf(TEXT("Failed to save level to: %s"), *Path));
 			}
 		}
@@ -287,13 +288,14 @@ FCortexCommandResult FCortexLevelLifecycleOps::CreateLevel(const TSharedPtr<FJso
 			const FString FilePath = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetMapPackageExtension());
 			FSavePackageArgs SaveArgs;
 			SaveArgs.TopLevelFlags = RF_Standalone;
+			SaveArgs.SaveFlags = SAVE_NoError;
 			const bool bSaved = UPackage::SavePackage(Package, NewWorld, *FilePath, SaveArgs);
 
 			NewWorld->DestroyWorld(false);
 
 			if (!bSaved)
 			{
-				return FCortexCommandRouter::Error(CortexErrorCodes::SerializationError,
+				return FCortexCommandRouter::Error(CortexErrorCodes::SaveFailed,
 					FString::Printf(TEXT("Failed to save level to: %s"), *Path));
 			}
 		}
@@ -309,13 +311,26 @@ FCortexCommandResult FCortexLevelLifecycleOps::OpenLevel(const TSharedPtr<FJsonO
 {
 	if (!Params.IsValid())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing params"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
 	}
 
 	FString Path;
-	if (!Params->TryGetStringField(TEXT("path"), Path) || Path.IsEmpty())
+	FString AssetPathAlias;
+	Params->TryGetStringField(TEXT("path"), Path);
+	Params->TryGetStringField(TEXT("asset_path"), AssetPathAlias);
+	if (!Path.IsEmpty() && !AssetPathAlias.IsEmpty() && Path != AssetPathAlias)
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+			TEXT("'path' and its alias 'asset_path' name different levels; pass only one"));
+	}
+	if (Path.IsEmpty())
+	{
+		Path = AssetPathAlias;
+	}
+	if (Path.IsEmpty())
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+			TEXT("Missing required parameter: path (or its alias asset_path)"));
 	}
 
 	FString ValidationError;
@@ -391,19 +406,19 @@ FCortexCommandResult FCortexLevelLifecycleOps::DuplicateLevel(const TSharedPtr<F
 {
 	if (!Params.IsValid())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing params"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
 	}
 
 	FString SourcePath;
 	if (!Params->TryGetStringField(TEXT("source_path"), SourcePath) || SourcePath.IsEmpty())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: source_path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: source_path"));
 	}
 
 	FString DestPath;
 	if (!Params->TryGetStringField(TEXT("dest_path"), DestPath) || DestPath.IsEmpty())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: dest_path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: dest_path"));
 	}
 
 	FString ValidationError;
@@ -441,10 +456,42 @@ FCortexCommandResult FCortexLevelLifecycleOps::DuplicateLevel(const TSharedPtr<F
 		return FCortexCommandRouter::Error(CortexErrorCodes::EditorBusy, TEXT("Cannot duplicate level while PIE is active"));
 	}
 
-	// Use template+save approach — UEditorAssetSubsystem::DuplicateAsset does not handle World assets reliably
+	// Duplication swaps the editor world and then reloads the current level from disk.
 	UWorld* CurrentWorld = GEditor->GetEditorWorldContext().World();
 	const FString CurrentLevelPath = CurrentWorld ? CurrentWorld->GetOutermost()->GetName() : TEXT("");
 
+	// An Untitled level has no file to reload, so it would be lost and the editor left on the duplicate.
+	if (CurrentWorld && !FPackageName::DoesPackageExist(CurrentLevelPath))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::LevelNotSaved,
+			TEXT("Current level has no map file, so it cannot be reopened after duplication. "
+				 "Save it in the editor or open a saved level first."));
+	}
+
+	bool bSaveCurrent = false;
+	Params->TryGetBoolField(TEXT("save_current"), bSaveCurrent);
+
+	bool bForce = false;
+	Params->TryGetBoolField(TEXT("force"), bForce);
+
+	if (bSaveCurrent && IsCurrentLevelDirty())
+	{
+		FEditorFileUtils::SaveDirtyPackages(false, true, true, true);
+	}
+
+	// Re-checked after save_current: the fast save skips packages that have no file yet.
+	if (!bForce && IsCurrentLevelDirty())
+	{
+		TSharedPtr<FJsonObject> ErrorDetails = MakeShared<FJsonObject>();
+		ErrorDetails->SetBoolField(TEXT("is_dirty"), true);
+		return FCortexCommandRouter::Error(CortexErrorCodes::UnsavedChanges,
+			bSaveCurrent
+				? TEXT("Current level still has unsaved changes after save_current=true (packages without a file are not saved). Save them in the editor, or use force=true to discard.")
+				: TEXT("Current level has unsaved changes. Use save_current=true to save first, or force=true to discard."),
+			ErrorDetails);
+	}
+
+	// Use template+save approach — UEditorAssetSubsystem::DuplicateAsset does not handle World assets reliably
 	const FString SourceFile = FPackageName::LongPackageNameToFilename(SourcePath, FPackageName::GetMapPackageExtension());
 	UWorld* TemplateWorld = UEditorLoadingAndSavingUtils::NewMapFromTemplate(SourceFile, false);
 	if (!TemplateWorld)
@@ -469,7 +516,7 @@ FCortexCommandResult FCortexLevelLifecycleOps::DuplicateLevel(const TSharedPtr<F
 
 	if (!bSaved)
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::SerializationError,
+		return FCortexCommandRouter::Error(CortexErrorCodes::SaveFailed,
 			FString::Printf(TEXT("Failed to save duplicated level to: %s"), *DestPath));
 	}
 
@@ -482,19 +529,19 @@ FCortexCommandResult FCortexLevelLifecycleOps::RenameLevel(const TSharedPtr<FJso
 {
 	if (!Params.IsValid())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing params"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
 	}
 
 	FString Path;
 	if (!Params->TryGetStringField(TEXT("path"), Path) || Path.IsEmpty())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: path"));
 	}
 
 	FString NewPath;
 	if (!Params->TryGetStringField(TEXT("new_path"), NewPath) || NewPath.IsEmpty())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: new_path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: new_path"));
 	}
 
 	FString ValidationError;
@@ -563,13 +610,13 @@ FCortexCommandResult FCortexLevelLifecycleOps::DeleteLevel(const TSharedPtr<FJso
 {
 	if (!Params.IsValid())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing params"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
 	}
 
 	FString Path;
 	if (!Params->TryGetStringField(TEXT("path"), Path) || Path.IsEmpty())
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidParameter, TEXT("Missing required parameter: path"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: path"));
 	}
 
 	FString ValidationError;
@@ -730,22 +777,37 @@ bool FCortexLevelLifecycleOps::IsCurrentLevelDirty()
 		return false;
 	}
 
-	if (World->GetOutermost()->IsDirty())
+	// One-file-per-actor edits dirty only the actors' external packages, not the map package.
+	auto IsLevelDirty = [](const ULevel* Level)
+	{
+		if (!Level)
+		{
+			return false;
+		}
+		if (Level->GetOutermost()->IsDirty())
+		{
+			return true;
+		}
+		for (const UPackage* ExternalPackage : Level->GetLoadedExternalObjectPackages())
+		{
+			if (ExternalPackage && ExternalPackage->IsDirty())
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+
+	if (World->GetOutermost()->IsDirty() || IsLevelDirty(World->PersistentLevel))
 	{
 		return true;
 	}
 
 	for (ULevelStreaming* Streaming : World->GetStreamingLevels())
 	{
-		if (Streaming && Streaming->IsLevelLoaded())
+		if (Streaming && Streaming->IsLevelLoaded() && IsLevelDirty(Streaming->GetLoadedLevel()))
 		{
-			if (ULevel* LoadedLevel = Streaming->GetLoadedLevel())
-			{
-				if (LoadedLevel->GetOutermost()->IsDirty())
-				{
-					return true;
-				}
-			}
+			return true;
 		}
 	}
 

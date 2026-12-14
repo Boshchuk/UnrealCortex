@@ -28,6 +28,785 @@ namespace
 	constexpr const TCHAR* CortexTextSourceLiteral = TEXT("literal");
 	constexpr const TCHAR* CortexTextSourceStringTable = TEXT("string_table");
 
+	/** Outcome of trying to read a bare FText string as localization export text. */
+	enum class ECortexExportTextParse : uint8
+	{
+		NotExportText,
+		Parsed,
+		Invalid,
+	};
+
+	/** True when the value starts with an engine localization export marker followed by optional
+	 *  whitespace and an opening parenthesis. Case-sensitive, like the engine's own peek marker; a
+	 *  bare marker without an argument list stays a literal. */
+	bool StartsWithLocalizationExportMarker(const FString& Value, const TCHAR* Marker)
+	{
+		const int32 MarkerLength = FCString::Strlen(Marker);
+		if (Value.Len() <= MarkerLength || !Value.StartsWith(Marker, ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+		int32 Index = MarkerLength;
+		while (Index < Value.Len() && FChar::IsWhitespace(Value[Index]))
+		{
+			++Index;
+		}
+		return Index < Value.Len() && Value[Index] == TEXT('(');
+	}
+
+	/** Import LOCTABLE(...) / NSLOCTEXT(...) the way Unreal export text is imported. A
+	 *  marker-prefixed value that does not parse completely is refused; it is never degraded to a
+	 *  literal display string.
+	 *
+	 *  ReadFromBuffer (with quotes required) always attempts the complex-export parse first; its only
+	 *  fallback is a quoted string, which cannot match a marker-prefixed buffer, so a parse failure
+	 *  returns null instead of the raw-string text. The private ReadFromBuffer_ComplexText helper is
+	 *  not used. */
+	ECortexExportTextParse TryImportLocalizationExportText(
+		const FString& Value,
+		FText& OutText,
+		FString& OutError)
+	{
+		const FString Trimmed = Value.TrimStartAndEnd();
+		const TCHAR* Marker = nullptr;
+		if (StartsWithLocalizationExportMarker(Trimmed, TEXT("LOCTABLE")))
+		{
+			Marker = TEXT("LOCTABLE");
+		}
+		else if (StartsWithLocalizationExportMarker(Trimmed, TEXT("NSLOCTEXT")))
+		{
+			Marker = TEXT("NSLOCTEXT");
+		}
+		else
+		{
+			return ECortexExportTextParse::NotExportText;
+		}
+
+		FText Parsed;
+		const TCHAR* Remainder = FTextStringHelper::ReadFromBuffer(
+			*Trimmed,
+			Parsed,
+			nullptr,
+			nullptr,
+			/*bRequiresQuotes=*/true);
+		if (Remainder == nullptr)
+		{
+			OutError = FString::Printf(
+				TEXT("FText value starting with %s( is not valid Unreal export text"),
+				Marker);
+			return ECortexExportTextParse::Invalid;
+		}
+		if (*Remainder != TEXT('\0'))
+		{
+			OutError = FString::Printf(
+				TEXT("FText export text %s(...) is followed by trailing content '%s'"),
+				Marker,
+				Remainder);
+			return ECortexExportTextParse::Invalid;
+		}
+
+		OutText = MoveTemp(Parsed);
+		return ECortexExportTextParse::Parsed;
+	}
+
+	/** Deferred instanced-sub-object retirement while a container value is staged.
+	 *  Container staging seeds from the live value, so the staged copy shares the live value's sub-objects;
+	 *  nothing may be marked garbage until the staged value is committed. Nested stages share the outermost
+	 *  scope, which owns the retirement decision. */
+	struct FDeferredRetirementState
+	{
+		int32 Depth = 0;
+		TArray<UObject*> Created;
+	};
+
+	FDeferredRetirementState DeferredRetirement;
+
+	/** Enters the deferred-retirement scope; only the outermost scope resets and applies the retirement. */
+	struct FDeferredRetireScope
+	{
+		FDeferredRetireScope()
+			: bRoot(DeferredRetirement.Depth++ == 0)
+		{
+			if (bRoot)
+			{
+				DeferredRetirement.Created.Reset();
+			}
+		}
+
+		~FDeferredRetireScope()
+		{
+			--DeferredRetirement.Depth;
+		}
+
+		FDeferredRetireScope(const FDeferredRetireScope&) = delete;
+		FDeferredRetireScope& operator=(const FDeferredRetireScope&) = delete;
+
+		bool IsRoot() const
+		{
+			return bRoot;
+		}
+
+		static bool IsDeferring()
+		{
+			return DeferredRetirement.Depth > 0;
+		}
+
+		bool bRoot = false;
+	};
+
+	/** Retires a replaced instanced sub-object. An instanced property can also reference an independent asset by
+	 *  path; that object is not owned by Outer and must never be marked as garbage. During container staging the
+	 *  retirement is deferred to the scope owner. */
+	void RetireOwnedSubObject(UObject* Existing, const UObject* Outer)
+	{
+		if (Existing != nullptr
+			&& Outer != nullptr
+			&& Existing->IsIn(Outer)
+			&& !FDeferredRetireScope::IsDeferring())
+		{
+			Existing->MarkAsGarbage();
+		}
+	}
+
+	void CollectStructObjectReferences(
+		const UStruct* StructType,
+		const void* StructData,
+		TSet<const UObject*>& OutReferences,
+		TSet<UObject*>& OutOwnedInstanced,
+		const UObject* Owner,
+		TSet<const UObject*>& VisitedObjects,
+		bool bDescendIntoOwnedInstanced);
+
+	/** Collects the hard object references a property value holds, including nested structs and containers.
+	 *  OutReferences holds every object the value references; OutOwnedInstanced holds the instanced objects
+	 *  owned by Owner. When bDescendIntoOwnedInstanced is set, owned instanced objects are also walked, so both
+	 *  sets become the transitive closure (an instanced child can own instanced children of its own). Callers
+	 *  use the transitive form only to protect objects, and the direct form to pick retirement candidates.
+	 *  Soft references are paths, not held objects, and are skipped. */
+	void CollectPropertyObjectReferences(
+		const FProperty* Property,
+		const void* ValuePtr,
+		TSet<const UObject*>& OutReferences,
+		TSet<UObject*>& OutOwnedInstanced,
+		const UObject* Owner,
+		TSet<const UObject*>& VisitedObjects,
+		bool bDescendIntoOwnedInstanced)
+	{
+		if (Property == nullptr || ValuePtr == nullptr)
+		{
+			return;
+		}
+
+		if (const FObjectProperty* ObjectProperty = CastField<FObjectProperty>(Property))
+		{
+			UObject* Object = ObjectProperty->GetObjectPropertyValue(ValuePtr);
+			if (Object != nullptr)
+			{
+				OutReferences.Add(Object);
+
+				const bool bOwnedInstanced = Owner != nullptr
+					&& Property->HasAllPropertyFlags(CPF_InstancedReference)
+					&& Object->IsIn(Owner);
+				if (bOwnedInstanced)
+				{
+					OutOwnedInstanced.Add(Object);
+
+					// Owned instanced objects can own instanced children of their own; walk them so a nested
+					// child is never mistaken for a staged leftover or for an unreferenced old object.
+					if (bDescendIntoOwnedInstanced && !VisitedObjects.Contains(Object))
+					{
+						VisitedObjects.Add(Object);
+						CollectStructObjectReferences(
+							Object->GetClass(),
+							Object,
+							OutReferences,
+							OutOwnedInstanced,
+							Owner,
+							VisitedObjects,
+							bDescendIntoOwnedInstanced);
+					}
+				}
+			}
+			return;
+		}
+
+		if (const FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property))
+		{
+			FScriptArrayHelper ArrayHelper(ArrayProperty, ValuePtr);
+			for (int32 Index = 0; Index < ArrayHelper.Num(); ++Index)
+			{
+				CollectPropertyObjectReferences(
+					ArrayProperty->Inner,
+					ArrayHelper.GetRawPtr(Index),
+					OutReferences,
+					OutOwnedInstanced,
+					Owner,
+					VisitedObjects,
+					bDescendIntoOwnedInstanced);
+			}
+			return;
+		}
+
+		if (const FMapProperty* MapProperty = CastField<FMapProperty>(Property))
+		{
+			FScriptMapHelper MapHelper(MapProperty, ValuePtr);
+			for (int32 Index = 0; Index < MapHelper.GetMaxIndex(); ++Index)
+			{
+				if (!MapHelper.IsValidIndex(Index))
+				{
+					continue;
+				}
+
+				CollectPropertyObjectReferences(
+					MapProperty->KeyProp,
+					MapHelper.GetKeyPtr(Index),
+					OutReferences,
+					OutOwnedInstanced,
+					Owner,
+					VisitedObjects,
+					bDescendIntoOwnedInstanced);
+				CollectPropertyObjectReferences(
+					MapProperty->ValueProp,
+					MapHelper.GetValuePtr(Index),
+					OutReferences,
+					OutOwnedInstanced,
+					Owner,
+					VisitedObjects,
+					bDescendIntoOwnedInstanced);
+			}
+			return;
+		}
+
+		if (const FSetProperty* SetProperty = CastField<FSetProperty>(Property))
+		{
+			FScriptSetHelper SetHelper(SetProperty, ValuePtr);
+			for (int32 Index = 0; Index < SetHelper.GetMaxIndex(); ++Index)
+			{
+				if (!SetHelper.IsValidIndex(Index))
+				{
+					continue;
+				}
+
+				CollectPropertyObjectReferences(
+					SetProperty->ElementProp,
+					SetHelper.GetElementPtr(Index),
+					OutReferences,
+					OutOwnedInstanced,
+					Owner,
+					VisitedObjects,
+					bDescendIntoOwnedInstanced);
+			}
+			return;
+		}
+
+		if (const FStructProperty* StructProperty = CastField<FStructProperty>(Property))
+		{
+			CollectStructObjectReferences(
+				StructProperty->Struct,
+				ValuePtr,
+				OutReferences,
+				OutOwnedInstanced,
+				Owner,
+				VisitedObjects,
+				bDescendIntoOwnedInstanced);
+		}
+	}
+
+	void CollectStructObjectReferences(
+		const UStruct* StructType,
+		const void* StructData,
+		TSet<const UObject*>& OutReferences,
+		TSet<UObject*>& OutOwnedInstanced,
+		const UObject* Owner,
+		TSet<const UObject*>& VisitedObjects,
+		bool bDescendIntoOwnedInstanced)
+	{
+		if (StructType == nullptr || StructData == nullptr)
+		{
+			return;
+		}
+
+		if (StructType == FInstancedStruct::StaticStruct())
+		{
+			const FInstancedStruct* Instance = static_cast<const FInstancedStruct*>(StructData);
+			if (Instance->IsValid())
+			{
+				CollectStructObjectReferences(
+					Instance->GetScriptStruct(),
+					Instance->GetMemory(),
+					OutReferences,
+					OutOwnedInstanced,
+					Owner,
+					VisitedObjects,
+					bDescendIntoOwnedInstanced);
+			}
+			return;
+		}
+
+		for (TFieldIterator<FProperty> It(StructType); It; ++It)
+		{
+			CollectPropertyObjectReferences(
+				*It,
+				It->ContainerPtrToValuePtr<void>(StructData),
+				OutReferences,
+				OutOwnedInstanced,
+				Owner,
+				VisitedObjects,
+				bDescendIntoOwnedInstanced);
+		}
+	}
+
+	/** Protected set: everything a value reaches through owned instanced objects, with the visited set
+	 *  terminating instanced cycles (UWidget::Slot <-> UPanelSlot::Content). Used to decide what must stay
+	 *  alive; it never widens the retirement candidates. */
+	void CollectReachableObjectReferences(
+		const FProperty* Property,
+		const void* ValuePtr,
+		TSet<const UObject*>& OutReferences,
+		TSet<UObject*>& OutOwnedInstanced,
+		const UObject* Owner)
+	{
+		TSet<const UObject*> VisitedObjects;
+		CollectPropertyObjectReferences(
+			Property, ValuePtr, OutReferences, OutOwnedInstanced, Owner, VisitedObjects,
+			/*bDescendIntoOwnedInstanced*/ true);
+	}
+
+	/** Candidate set: only the instanced objects the value itself holds. A child that is reachable only
+	 *  through another instanced object is not this write's to retire. */
+	void CollectDirectObjectReferences(
+		const FProperty* Property,
+		const void* ValuePtr,
+		TSet<const UObject*>& OutReferences,
+		TSet<UObject*>& OutOwnedInstanced,
+		const UObject* Owner)
+	{
+		TSet<const UObject*> VisitedObjects;
+		CollectPropertyObjectReferences(
+			Property, ValuePtr, OutReferences, OutOwnedInstanced, Owner, VisitedObjects,
+			/*bDescendIntoOwnedInstanced*/ false);
+	}
+
+	/** JSON type name used by refusal warnings. */
+	const TCHAR* JsonTypeName(const TSharedPtr<FJsonValue>& JsonValue)
+	{
+		if (!JsonValue.IsValid())
+		{
+			return TEXT("Invalid");
+		}
+
+		switch (JsonValue->Type)
+		{
+		case EJson::None:
+			return TEXT("None");
+		case EJson::Null:
+			return TEXT("Null");
+		case EJson::String:
+			return TEXT("String");
+		case EJson::Number:
+			return TEXT("Number");
+		case EJson::Boolean:
+			return TEXT("Boolean");
+		case EJson::Array:
+			return TEXT("Array");
+		case EJson::Object:
+			return TEXT("Object");
+		default:
+			return TEXT("Unknown");
+		}
+	}
+
+	/** Records a refusal that names the property, the JSON type it accepts and the type it received. */
+	void AddJsonTypeMismatchWarning(
+		TArray<FString>& OutWarnings,
+		const FProperty* Property,
+		const TCHAR* ExpectedType,
+		const TSharedPtr<FJsonValue>& JsonValue)
+	{
+		OutWarnings.Add(FString::Printf(
+			TEXT("Property '%s' expects a JSON %s value but received %s"),
+			*Property->GetName(),
+			ExpectedType,
+			JsonTypeName(JsonValue)));
+	}
+
+	/** Numeric gate: a JSON number, or a JSON string that parses completely as a number ("5", not "abc"). */
+	bool GetNumericJsonProbe(const TSharedPtr<FJsonValue>& JsonValue, double& OutProbe)
+	{
+		if (!JsonValue.IsValid())
+		{
+			return false;
+		}
+
+		if (JsonValue->Type != EJson::Number && JsonValue->Type != EJson::String)
+		{
+			return false;
+		}
+
+		// The typed integer overloads of a JSON string lex without a range check (and yield 0 for text),
+		// so the numeric gate asks the double overload, which reports whether the string is numeric.
+		return JsonValue->TryGetNumber(OutProbe);
+	}
+
+	/** Range gates applied to the numeric probe before the value is applied to a scalar property. */
+	bool FitsInt32(double Value)
+	{
+		return Value >= static_cast<double>(TNumericLimits<int32>::Min())
+			&& Value <= static_cast<double>(TNumericLimits<int32>::Max());
+	}
+
+	bool FitsInt64(double Value)
+	{
+		// 2^63-1 is not exactly representable as a double, so compare against the exact power of two.
+		return Value >= -9223372036854775808.0 && Value < 9223372036854775808.0;
+	}
+
+	bool FitsUInt8(double Value)
+	{
+		return Value >= 0.0 && Value <= static_cast<double>(TNumericLimits<uint8>::Max());
+	}
+
+	bool FitsFloat(double Value)
+	{
+		return Value >= -static_cast<double>(TNumericLimits<float>::Max())
+			&& Value <= static_cast<double>(TNumericLimits<float>::Max());
+	}
+
+	/**
+	 * Applies a validated numeric JSON value to an integer scalar. A JSON number truncates toward zero
+	 * from the probe, matching the historical static_cast behaviour; a numeric string keeps the exact
+	 * integer lexer so large values do not lose precision through a double.
+	 */
+	template <typename NumericType>
+	bool TryGetIntegerJsonValue(const TSharedPtr<FJsonValue>& JsonValue, double NumericProbe, NumericType& OutValue)
+	{
+		if (JsonValue->Type != EJson::String)
+		{
+			OutValue = static_cast<NumericType>(NumericProbe);
+			return true;
+		}
+
+		return JsonValue->TryGetNumber(OutValue);
+	}
+
+	/** Records that a numeric value cannot be represented by the target property. */
+	void AddJsonRangeWarning(
+		TArray<FString>& OutWarnings,
+		const FProperty* Property,
+		const TSharedPtr<FJsonValue>& JsonValue)
+	{
+		OutWarnings.Add(FString::Printf(
+			TEXT("Property '%s' cannot store the JSON %s value %s: out of range"),
+			*Property->GetName(),
+			JsonTypeName(JsonValue),
+			*JsonValue->AsString()));
+	}
+
+	/** Warns with the declared enumerator names for a value the enum does not accept. */
+	void AddEnumValueWarning(TArray<FString>& OutWarnings, const UEnum* Enum, const FString& InputValue)
+	{
+		TArray<FString> ValidValues;
+		for (int32 Index = 0; Index < Enum->NumEnums() - 1; ++Index)
+		{
+			ValidValues.Add(Enum->GetNameStringByIndex(Index));
+		}
+
+		OutWarnings.Add(FString::Printf(
+			TEXT("Unknown enum value '%s' for %s. Valid: %s"),
+			*InputValue, *Enum->GetName(), *FString::Join(ValidValues, TEXT(", "))));
+	}
+
+	/**
+	 * Resolves a JSON enum value: a declared enumerator name, or a numeric value the enum accepts.
+	 * Numeric values must be declared (flag enums additionally accept flag combinations), so a value
+	 * outside the enum is refused instead of being stored or wrapped.
+	 */
+	bool TryResolveEnumJsonValue(
+		const TSharedPtr<FJsonValue>& JsonValue,
+		const FProperty* Property,
+		const UEnum* Enum,
+		int64& OutValue,
+		TArray<FString>& OutWarnings)
+	{
+		double NumericProbe = 0.0;
+		if (GetNumericJsonProbe(JsonValue, NumericProbe))
+		{
+			// A numeric enum value must name a declared enumerator exactly: a fractional value must not
+			// round or truncate into a different enumerator.
+			if (!FitsInt64(NumericProbe) || FMath::TruncToDouble(NumericProbe) != NumericProbe)
+			{
+				AddEnumValueWarning(OutWarnings, Enum, JsonValue->AsString());
+				return false;
+			}
+
+			const int64 EnumValue = static_cast<int64>(NumericProbe);
+			if (!Enum->IsValidEnumValueOrBitfield(EnumValue))
+			{
+				AddEnumValueWarning(
+					OutWarnings, Enum, FString::Printf(TEXT("%lld"), static_cast<long long>(EnumValue)));
+				return false;
+			}
+
+			OutValue = EnumValue;
+			return true;
+		}
+
+		if (JsonValue->Type != EJson::String)
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String or Number"), JsonValue);
+			return false;
+		}
+
+		const FString InputValue = JsonValue->AsString();
+		const int64 EnumValue = Enum->GetValueByNameString(InputValue);
+		if (EnumValue == INDEX_NONE)
+		{
+			AddEnumValueWarning(OutWarnings, Enum, InputValue);
+			return false;
+		}
+
+		OutValue = EnumValue;
+		return true;
+	}
+
+	/** Owns a temporary, initialized value buffer so container writes can be converted before they commit. */
+	struct FTemporaryPropertyValue
+	{
+		explicit FTemporaryPropertyValue(const FProperty* InProperty)
+			: Property(InProperty)
+			, Value(FMemory::Malloc(
+				static_cast<SIZE_T>(Property->GetSize()),
+				static_cast<uint32>(Property->GetMinAlignment())))
+		{
+			Property->InitializeValue(Value);
+		}
+
+		~FTemporaryPropertyValue()
+		{
+			Property->DestroyValue(Value);
+			FMemory::Free(Value);
+		}
+
+		FTemporaryPropertyValue(const FTemporaryPropertyValue&) = delete;
+		FTemporaryPropertyValue& operator=(const FTemporaryPropertyValue&) = delete;
+
+		void* Get() const
+		{
+			return Value;
+		}
+
+		const FProperty* Property = nullptr;
+		void* Value = nullptr;
+	};
+
+	/** True when every field of the struct (including inherited ones) is a scalar numeric property
+	 *  kind that JsonToProperty can write. */
+	bool IsNumericStructType(const UScriptStruct* StructType)
+	{
+		if (StructType == nullptr)
+		{
+			return false;
+		}
+
+		bool bHasFields = false;
+		for (TFieldIterator<FProperty> It(StructType); It; ++It)
+		{
+			bHasFields = true;
+
+			const FProperty* Prop = *It;
+			bool bSupported =
+				Prop->IsA<FFloatProperty>() ||
+				Prop->IsA<FDoubleProperty>() ||
+				Prop->IsA<FIntProperty>() ||
+				Prop->IsA<FInt64Property>();
+			if (!bSupported)
+			{
+				const FByteProperty* ByteProp = CastField<FByteProperty>(Prop);
+				bSupported = ByteProp != nullptr && ByteProp->GetIntPropertyEnum() == nullptr;
+			}
+
+			if (!bSupported)
+			{
+				return false;
+			}
+		}
+		return bHasFields;
+	}
+
+	/** Strict numeric literal check: signed decimal integers, or floating point with at most one
+	 *  decimal point and an optional exponent. Rejects trailing garbage and NaN/Inf spellings. */
+	bool IsStrictNumericToken(const FString& Token, bool bInteger)
+	{
+		const TCHAR* Cursor = *Token;
+		if (*Cursor == TEXT('+') || *Cursor == TEXT('-'))
+		{
+			++Cursor;
+		}
+
+		if (bInteger)
+		{
+			if (!FChar::IsDigit(*Cursor))
+			{
+				return false;
+			}
+			while (FChar::IsDigit(*Cursor))
+			{
+				++Cursor;
+			}
+			return *Cursor == TEXT('\0');
+		}
+
+		bool bHasDigit = false;
+		while (FChar::IsDigit(*Cursor))
+		{
+			bHasDigit = true;
+			++Cursor;
+		}
+		if (*Cursor == TEXT('.'))
+		{
+			++Cursor;
+			while (FChar::IsDigit(*Cursor))
+			{
+				bHasDigit = true;
+				++Cursor;
+			}
+		}
+		if (!bHasDigit)
+		{
+			return false;
+		}
+		if (*Cursor == TEXT('e') || *Cursor == TEXT('E'))
+		{
+			++Cursor;
+			if (*Cursor == TEXT('+') || *Cursor == TEXT('-'))
+			{
+				++Cursor;
+			}
+			bool bHasExponentDigit = false;
+			while (FChar::IsDigit(*Cursor))
+			{
+				bHasExponentDigit = true;
+				++Cursor;
+			}
+			if (!bHasExponentDigit)
+			{
+				return false;
+			}
+		}
+		return *Cursor == TEXT('\0');
+	}
+
+	/** Parses the named-field Unreal text form, e.g. "(R=0.8,G=0.2,B=0.1,A=1)", for numeric structs
+	 *  into a staged value. The engine's own struct importer silently zeroes malformed numeric fields,
+	 *  so every field is validated here before it can reach the live value. */
+	bool ImportNumericStructText(
+		const FString& Text,
+		const FStructProperty* StructProp,
+		const void* LiveValue,
+		void* StagedValue,
+		UObject* Outer,
+		TArray<FString>& OutWarnings)
+	{
+		FString Inner = Text.TrimStartAndEnd();
+		if (!Inner.StartsWith(TEXT("(")) || !Inner.EndsWith(TEXT(")")))
+		{
+			return false;
+		}
+		Inner = Inner.Mid(1, Inner.Len() - 2).TrimStartAndEnd();
+		if (Inner.IsEmpty())
+		{
+			return false;
+		}
+
+		TArray<FString> Segments;
+		Inner.ParseIntoArray(Segments, TEXT(","), true);
+		if (Segments.Num() == 0)
+		{
+			return false;
+		}
+
+		// Seed from the live value so fields omitted from the text keep their current values,
+		// matching the object-form merge semantics.
+		StructProp->CopyCompleteValue(StagedValue, LiveValue);
+
+		TSet<FName> SeenFields;
+		bool bSuccess = true;
+		for (const FString& RawSegment : Segments)
+		{
+			const FString Segment = RawSegment.TrimStartAndEnd();
+			int32 EqualsIndex = INDEX_NONE;
+			if (!Segment.FindChar(TEXT('='), EqualsIndex))
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct text field '%s' must use Field=Value syntax"), *Segment));
+				bSuccess = false;
+				continue;
+			}
+
+			const FString FieldName = Segment.Left(EqualsIndex).TrimStartAndEnd();
+			const FString FieldText = Segment.Mid(EqualsIndex + 1).TrimStartAndEnd();
+			if (FieldName.IsEmpty() || FieldText.IsEmpty())
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct text field '%s' must name a field and a value"), *Segment));
+				bSuccess = false;
+				continue;
+			}
+
+			const FProperty* FieldProperty = StructProp->Struct->FindPropertyByName(FName(*FieldName));
+			const FNumericProperty* NumericProperty = CastField<FNumericProperty>(FieldProperty);
+			if (NumericProperty == nullptr)
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct text field '%s' is not a numeric property of '%s'"),
+					*FieldName,
+					*StructProp->Struct->GetName()));
+				bSuccess = false;
+				continue;
+			}
+
+			if (SeenFields.Contains(FieldProperty->GetFName()))
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct text field '%s' is set more than once"), *FieldName));
+				bSuccess = false;
+				continue;
+			}
+			SeenFields.Add(FieldProperty->GetFName());
+
+			if (!IsStrictNumericToken(FieldText, NumericProperty->IsInteger()))
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct text field '%s' is not a valid %s literal: '%s'"),
+					*FieldName,
+					NumericProperty->IsInteger() ? TEXT("integer") : TEXT("numeric"),
+					*FieldText));
+				bSuccess = false;
+				continue;
+			}
+
+			// Integer text stays a string so int64 values keep their precision; floating point text
+			// becomes a number because the JSON string numeric probe does not accept exponents.
+			TSharedPtr<FJsonValue> FieldJson;
+			if (NumericProperty->IsInteger())
+			{
+				FieldJson = MakeShared<FJsonValueString>(FieldText);
+			}
+			else
+			{
+				FieldJson = MakeShared<FJsonValueNumber>(FCString::Atod(*FieldText));
+			}
+
+			void* FieldPtr = FieldProperty->ContainerPtrToValuePtr<void>(StagedValue);
+			if (!FCortexSerializer::JsonToProperty(FieldJson, FieldProperty, FieldPtr, Outer, OutWarnings))
+			{
+				bSuccess = false;
+			}
+		}
+
+		return bSuccess;
+	}
+
 	void AppendSerializationIssues(FCortexPropertySerializationResult& Target, const FCortexPropertySerializationResult& Source)
 	{
 		Target.Issues.Append(Source.Issues);
@@ -333,18 +1112,27 @@ TSharedPtr<FJsonObject> FCortexSerializer::TextToJson(const FText& Text)
 	Result->SetStringField(TEXT("value"), Text.ToString());
 
 	FName TableId;
-	FString Key;
-	if (FTextInspector::GetTableIdAndKey(Text, TableId, Key))
+	FString TableKey;
+	if (FTextInspector::GetTableIdAndKey(Text, TableId, TableKey))
 	{
 		Result->SetStringField(TEXT("source_kind"), CortexTextSourceStringTable);
 		TSharedPtr<FJsonObject> StringTableObject = MakeShared<FJsonObject>();
 		StringTableObject->SetStringField(TEXT("table_id"), TableId.ToString());
-		StringTableObject->SetStringField(TEXT("key"), Key);
+		StringTableObject->SetStringField(TEXT("key"), TableKey);
 		Result->SetObjectField(TEXT("string_table"), StringTableObject);
 	}
 	else
 	{
 		Result->SetStringField(TEXT("source_kind"), CortexTextSourceLiteral);
+		// A literal's localization identity is the namespace/key pair. It is not derivable from the
+		// display text and is what a reparent/adoption must preserve, so it is reported whenever present.
+		const TOptional<FString> Namespace = FTextInspector::GetNamespace(Text);
+		const TOptional<FString> Key = FTextInspector::GetKey(Text);
+		if (Namespace.IsSet() && Key.IsSet() && !Key->IsEmpty())
+		{
+			Result->SetStringField(TEXT("namespace"), Namespace.GetValue());
+			Result->SetStringField(TEXT("key"), Key.GetValue());
+		}
 	}
 
 	return Result;
@@ -371,6 +1159,26 @@ bool FCortexSerializer::NormalizeTextDescriptor(
 
 	if (!InputObject.IsValid())
 	{
+		FText ImportedText;
+		FString ImportError;
+		switch (TryImportLocalizationExportText(LiteralValue, ImportedText, ImportError))
+		{
+		case ECortexExportTextParse::Parsed:
+			// The parsed text is authoritative: LOCTABLE becomes a String Table reference and
+			// NSLOCTEXT a namespaced literal, exactly as TextToJson reports the readback.
+			OutDescriptor = FCortexSerializer::TextToJson(ImportedText);
+			if (OutText != nullptr)
+			{
+				*OutText = MoveTemp(ImportedText);
+			}
+			return true;
+		case ECortexExportTextParse::Invalid:
+			OutErrors.Add(ImportError);
+			return false;
+		case ECortexExportTextParse::NotExportText:
+			break;
+		}
+
 		Normalized->SetStringField(TEXT("source_kind"), CortexTextSourceLiteral);
 		Normalized->SetStringField(TEXT("value"), LiteralValue);
 		OutDescriptor = Normalized;
@@ -385,12 +1193,6 @@ bool FCortexSerializer::NormalizeTextDescriptor(
 	if (InputObject->TryGetStringField(TEXT("type"), Type) && Type != CortexTextType)
 	{
 		OutErrors.Add(FString::Printf(TEXT("FText descriptor type must be '%s'"), CortexTextType));
-		return false;
-	}
-
-	if (!InputObject->TryGetStringField(TEXT("value"), LiteralValue))
-	{
-		OutErrors.Add(TEXT("FText descriptor missing required 'value' string"));
 		return false;
 	}
 
@@ -411,19 +1213,73 @@ bool FCortexSerializer::NormalizeTextDescriptor(
 		return false;
 	}
 
+	// The String Table identity is the value; a display value is optional there and is filled in
+	// below from the reference. A literal still requires its display text.
+	const TSharedPtr<FJsonValue> ValueField = InputObject->TryGetField(TEXT("value"));
+	const bool bHasValueField = ValueField.IsValid();
+	if (bHasValueField && ValueField->Type != EJson::String)
+	{
+		OutErrors.Add(TEXT("FText descriptor 'value' must be a string"));
+		return false;
+	}
+	if (!bHasValueField && SourceKind == CortexTextSourceLiteral)
+	{
+		OutErrors.Add(TEXT("FText descriptor missing required 'value' string"));
+		return false;
+	}
+	if (bHasValueField)
+	{
+		LiteralValue = ValueField->AsString();
+	}
+
 	Normalized->SetStringField(TEXT("source_kind"), SourceKind);
-	Normalized->SetStringField(TEXT("value"), LiteralValue);
 
 	if (SourceKind == CortexTextSourceLiteral)
 	{
+		Normalized->SetStringField(TEXT("value"), LiteralValue);
 		if (bHasStringTable)
 		{
 			OutErrors.Add(TEXT("Literal FText descriptor must not include string_table"));
 			return false;
 		}
+		const TSharedPtr<FJsonValue> NamespaceValue = InputObject->TryGetField(TEXT("namespace"));
+		const TSharedPtr<FJsonValue> KeyValue = InputObject->TryGetField(TEXT("key"));
+		if (NamespaceValue.IsValid() && NamespaceValue->Type != EJson::String)
+		{
+			OutErrors.Add(TEXT("Literal FText namespace must be a string"));
+			return false;
+		}
+		if (KeyValue.IsValid() && KeyValue->Type != EJson::String)
+		{
+			OutErrors.Add(TEXT("Literal FText key must be a string"));
+			return false;
+		}
+		const bool bHasNamespace = NamespaceValue.IsValid();
+		const bool bHasKey = KeyValue.IsValid();
+		if (bHasNamespace != bHasKey)
+		{
+			OutErrors.Add(TEXT("Literal FText descriptor must supply namespace (which may be empty) and key together"));
+			return false;
+		}
+		FString Namespace;
+		FString Key;
+		if (bHasNamespace)
+		{
+			Namespace = NamespaceValue->AsString();
+			Key = KeyValue->AsString();
+			if (Key.IsEmpty())
+			{
+				OutErrors.Add(TEXT("Literal FText key must be non-empty"));
+				return false;
+			}
+			Normalized->SetStringField(TEXT("namespace"), Namespace);
+			Normalized->SetStringField(TEXT("key"), Key);
+		}
 		if (OutText != nullptr)
 		{
-			*OutText = FText::FromString(LiteralValue);
+			*OutText = bHasNamespace
+				? FText::ChangeKey(Namespace, Key, FText::FromString(LiteralValue))
+				: FText::FromString(LiteralValue);
 		}
 		OutDescriptor = Normalized;
 		return true;
@@ -451,11 +1307,20 @@ bool FCortexSerializer::NormalizeTextDescriptor(
 	TSharedPtr<FJsonObject> NormalizedStringTable = MakeShared<FJsonObject>();
 	NormalizedStringTable->SetStringField(TEXT("table_id"), TableId);
 	NormalizedStringTable->SetStringField(TEXT("key"), Key);
+
+	// A missing display value is filled with exactly what TextToJson reports for this reference:
+	// the source string when the table is loaded, the engine's placeholder otherwise.
+	const FText TableText = FText::FromStringTable(FName(*TableId), Key);
+	if (!bHasValueField)
+	{
+		LiteralValue = TableText.ToString();
+	}
+	Normalized->SetStringField(TEXT("value"), LiteralValue);
 	Normalized->SetObjectField(TEXT("string_table"), NormalizedStringTable);
 
 	if (OutText != nullptr)
 	{
-		*OutText = FText::FromStringTable(FName(*TableId), Key);
+		*OutText = TableText;
 	}
 
 	OutDescriptor = Normalized;
@@ -490,7 +1355,8 @@ bool FCortexSerializer::TextDescriptorsEqual(
 	{
 		return false;
 	}
-	if (NormalizedLeft->GetStringField(TEXT("value")) != NormalizedRight->GetStringField(TEXT("value")))
+	if (!NormalizedLeft->GetStringField(TEXT("value")).Equals(
+			NormalizedRight->GetStringField(TEXT("value")), ESearchCase::CaseSensitive))
 	{
 		return false;
 	}
@@ -498,8 +1364,25 @@ bool FCortexSerializer::TextDescriptorsEqual(
 	{
 		const TSharedPtr<FJsonObject> LeftTable = NormalizedLeft->GetObjectField(TEXT("string_table"));
 		const TSharedPtr<FJsonObject> RightTable = NormalizedRight->GetObjectField(TEXT("string_table"));
-		return LeftTable->GetStringField(TEXT("table_id")) == RightTable->GetStringField(TEXT("table_id"))
-			&& LeftTable->GetStringField(TEXT("key")) == RightTable->GetStringField(TEXT("key"));
+		return LeftTable->GetStringField(TEXT("table_id")).Equals(
+				RightTable->GetStringField(TEXT("table_id")), ESearchCase::CaseSensitive)
+			&& LeftTable->GetStringField(TEXT("key")).Equals(
+				RightTable->GetStringField(TEXT("key")), ESearchCase::CaseSensitive);
+	}
+
+	// Two literals with the same display text are different localizable identities when namespace/key differ.
+	const bool bLeftHasNamespace = NormalizedLeft->HasField(TEXT("namespace"));
+	const bool bRightHasNamespace = NormalizedRight->HasField(TEXT("namespace"));
+	if (bLeftHasNamespace != bRightHasNamespace)
+	{
+		return false;
+	}
+	if (bLeftHasNamespace)
+	{
+		return NormalizedLeft->GetStringField(TEXT("namespace")).Equals(
+				NormalizedRight->GetStringField(TEXT("namespace")), ESearchCase::CaseSensitive)
+			&& NormalizedLeft->GetStringField(TEXT("key")).Equals(
+				NormalizedRight->GetStringField(TEXT("key")), ESearchCase::CaseSensitive);
 	}
 
 	return true;
@@ -547,9 +1430,13 @@ FCortexPropertySerializationResult FCortexSerializer::PropertyToJsonDeep(const F
 
 		FName TableId;
 		FString Key;
+		const TOptional<FString> Namespace = FTextInspector::GetNamespace(TextValue);
+		const TOptional<FString> ModelKey = FTextInspector::GetKey(TextValue);
+		const bool bHasLiteralIdentity = Namespace.IsSet() && ModelKey.IsSet() && !ModelKey->IsEmpty();
 		if (Policy.bIncludeTextMetadata
 			&& !TextValue.IsEmpty()
-			&& !FTextInspector::GetTableIdAndKey(TextValue, TableId, Key))
+			&& !FTextInspector::GetTableIdAndKey(TextValue, TableId, Key)
+			&& !bHasLiteralIdentity)
 		{
 			AddIssue(
 				Result,
@@ -981,38 +1868,9 @@ namespace
 
 TSharedPtr<FJsonObject> FCortexSerializer::StructToJson(const UStruct* StructType, const void* StructData)
 {
-	TSharedPtr<FJsonObject> JsonObject = MakeShared<FJsonObject>();
-
-	if (StructType == nullptr || StructData == nullptr)
-	{
-		return JsonObject;
-	}
-
-	// Special case: if the top-level struct IS an FInstancedStruct, unwrap it
-	if (StructType == FInstancedStruct::StaticStruct())
-	{
-		const FInstancedStruct* Instance = static_cast<const FInstancedStruct*>(StructData);
-		if (Instance->IsValid())
-		{
-			JsonObject = StructToJson(Instance->GetScriptStruct(), Instance->GetMemory());
-			JsonObject->SetStringField(TEXT("_struct_type"), Instance->GetScriptStruct()->GetName());
-		}
-		return JsonObject;
-	}
-
-	for (TFieldIterator<FProperty> It(StructType); It; ++It)
-	{
-		const FProperty* Property = *It;
-		const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(StructData);
-
-		TSharedPtr<FJsonValue> JsonValue = PropertyToJson(Property, ValuePtr);
-		if (JsonValue.IsValid())
-		{
-			JsonObject->SetField(Property->GetName(), JsonValue);
-		}
-	}
-
-	return JsonObject;
+	TArray<const UObject*> ExpandedObjects;
+	return StructToJsonInternal(
+		StructType, StructData, nullptr, ExpandedObjects, 0, FCortexSerializationPolicy().MaxDepth);
 }
 
 TSharedPtr<FJsonObject> FCortexSerializer::StructToJson(const UStruct* StructType, const void* StructData, const TSet<FString>& FieldFilter)
@@ -1022,6 +1880,19 @@ TSharedPtr<FJsonObject> FCortexSerializer::StructToJson(const UStruct* StructTyp
 		return StructToJson(StructType, StructData);
 	}
 
+	TArray<const UObject*> ExpandedObjects;
+	return StructToJsonInternal(
+		StructType, StructData, &FieldFilter, ExpandedObjects, 0, FCortexSerializationPolicy().MaxDepth);
+}
+
+TSharedPtr<FJsonObject> FCortexSerializer::StructToJsonInternal(
+	const UStruct* StructType,
+	const void* StructData,
+	const TSet<FString>* FieldFilter,
+	TArray<const UObject*>& ExpandedObjects,
+	int32 Depth,
+	int32 MaxDepth)
+{
 	TSharedPtr<FJsonObject> JsonObject = MakeShared<FJsonObject>();
 
 	if (StructType == nullptr || StructData == nullptr)
@@ -1029,17 +1900,31 @@ TSharedPtr<FJsonObject> FCortexSerializer::StructToJson(const UStruct* StructTyp
 		return JsonObject;
 	}
 
+	// Special case: if the unfiltered top-level struct IS an FInstancedStruct, unwrap it. The filtered
+	// overload keeps filtering the given struct's own properties, as it always has.
+	if (FieldFilter == nullptr && StructType == FInstancedStruct::StaticStruct())
+	{
+		const FInstancedStruct* Instance = static_cast<const FInstancedStruct*>(StructData);
+		if (Instance->IsValid())
+		{
+			JsonObject = StructToJsonInternal(
+				Instance->GetScriptStruct(), Instance->GetMemory(), FieldFilter, ExpandedObjects, Depth, MaxDepth);
+			JsonObject->SetStringField(TEXT("_struct_type"), Instance->GetScriptStruct()->GetName());
+		}
+		return JsonObject;
+	}
+
 	for (TFieldIterator<FProperty> It(StructType); It; ++It)
 	{
 		const FProperty* Property = *It;
-		if (!FieldFilter.Contains(Property->GetName()))
+		if (FieldFilter != nullptr && !FieldFilter->Contains(Property->GetName()))
 		{
 			continue;
 		}
 
 		const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(StructData);
 
-		TSharedPtr<FJsonValue> JsonValue = PropertyToJson(Property, ValuePtr);
+		TSharedPtr<FJsonValue> JsonValue = PropertyToJsonInternal(Property, ValuePtr, ExpandedObjects, Depth, MaxDepth);
 		if (JsonValue.IsValid())
 		{
 			JsonObject->SetField(Property->GetName(), JsonValue);
@@ -1068,6 +1953,17 @@ TSharedPtr<FJsonObject> FCortexSerializer::NonDefaultPropertiesToJson(const UObj
 }
 
 TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Property, const void* ValuePtr)
+{
+	TArray<const UObject*> ExpandedObjects;
+	return PropertyToJsonInternal(Property, ValuePtr, ExpandedObjects, 0, FCortexSerializationPolicy().MaxDepth);
+}
+
+TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJsonInternal(
+	const FProperty* Property,
+	const void* ValuePtr,
+	TArray<const UObject*>& ExpandedObjects,
+	int32 Depth,
+	int32 MaxDepth)
 {
 	if (Property == nullptr || ValuePtr == nullptr)
 	{
@@ -1129,7 +2025,7 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 		const UEnum* Enum = EnumProp->GetEnum();
 		const FNumericProperty* UnderlyingProp = EnumProp->GetUnderlyingProperty();
 		int64 Value = UnderlyingProp->GetSignedIntPropertyValue(ValuePtr);
-		FString EnumName = Enum->GetNameStringByIndex(static_cast<int32>(Value));
+		FString EnumName = Enum->GetNameStringByValue(Value);
 		return MakeShared<FJsonValueString>(EnumName);
 	}
 
@@ -1139,7 +2035,7 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 		if (const UEnum* Enum = ByteProp->GetIntPropertyEnum())
 		{
 			int64 Value = static_cast<int64>(ByteProp->GetPropertyValue(ValuePtr));
-			FString EnumName = Enum->GetNameStringByIndex(static_cast<int32>(Value));
+			FString EnumName = Enum->GetNameStringByValue(Value);
 			return MakeShared<FJsonValueString>(EnumName);
 		}
 		return MakeShared<FJsonValueNumber>(static_cast<double>(ByteProp->GetPropertyValue(ValuePtr)));
@@ -1173,7 +2069,8 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 			const FInstancedStruct* Instance = static_cast<const FInstancedStruct*>(ValuePtr);
 			if (Instance->IsValid())
 			{
-				TSharedPtr<FJsonObject> Obj = StructToJson(Instance->GetScriptStruct(), Instance->GetMemory());
+				TSharedPtr<FJsonObject> Obj = StructToJsonInternal(
+					Instance->GetScriptStruct(), Instance->GetMemory(), nullptr, ExpandedObjects, Depth, MaxDepth);
 				Obj->SetStringField(TEXT("_struct_type"), Instance->GetScriptStruct()->GetName());
 				return MakeShared<FJsonValueObject>(Obj);
 			}
@@ -1188,7 +2085,8 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 		}
 
 		// Default: recursive struct serialization
-		TSharedPtr<FJsonObject> NestedObj = StructToJson(StructProp->Struct, ValuePtr);
+		TSharedPtr<FJsonObject> NestedObj = StructToJsonInternal(
+			StructProp->Struct, ValuePtr, nullptr, ExpandedObjects, Depth, MaxDepth);
 		return MakeShared<FJsonValueObject>(NestedObj);
 	}
 
@@ -1202,7 +2100,8 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 		for (int32 Index = 0; Index < ArrayHelper.Num(); ++Index)
 		{
 			const void* ElementPtr = ArrayHelper.GetRawPtr(Index);
-			TSharedPtr<FJsonValue> ElementValue = PropertyToJson(ArrayProp->Inner, ElementPtr);
+			TSharedPtr<FJsonValue> ElementValue = PropertyToJsonInternal(
+				ArrayProp->Inner, ElementPtr, ExpandedObjects, Depth, MaxDepth);
 			if (ElementValue.IsValid())
 			{
 				JsonArray.Add(ElementValue);
@@ -1232,7 +2131,8 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 
 			// Get value
 			const void* MapValuePtr = MapHelper.GetValuePtr(Index);
-			TSharedPtr<FJsonValue> JsonValue = PropertyToJson(MapProp->ValueProp, MapValuePtr);
+			TSharedPtr<FJsonValue> JsonValue = PropertyToJsonInternal(
+				MapProp->ValueProp, MapValuePtr, ExpandedObjects, Depth, MaxDepth);
 			if (JsonValue.IsValid())
 			{
 				MapObj->SetField(KeyString, JsonValue);
@@ -1256,7 +2156,8 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 			}
 
 			const void* ElementPtr = SetHelper.GetElementPtr(Index);
-			TSharedPtr<FJsonValue> ElementValue = PropertyToJson(SetProp->ElementProp, ElementPtr);
+			TSharedPtr<FJsonValue> ElementValue = PropertyToJsonInternal(
+				SetProp->ElementProp, ElementPtr, ExpandedObjects, Depth, MaxDepth);
 			if (ElementValue.IsValid())
 			{
 				JsonArray.Add(ElementValue);
@@ -1275,9 +2176,21 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 			// Instanced sub-object: serialize as {"_class": "...", "properties": {...}}
 			if (Property->HasAllPropertyFlags(CPF_InstancedReference))
 			{
+				// Cycles (UWidget::Slot -> UPanelSlot::Content -> Slot) and pathological depth would
+				// otherwise recurse forever. The non-instanced representation is the object path.
+				if (ExpandedObjects.Contains(Object) || Depth >= MaxDepth)
+				{
+					return MakeShared<FJsonValueString>(Object->GetPathName());
+				}
+
 				TSharedPtr<FJsonObject> SubObj = MakeShared<FJsonObject>();
 				SubObj->SetStringField(TEXT("_class"), Object->GetClass()->GetName());
-				TSharedPtr<FJsonObject> Props = StructToJson(Object->GetClass(), static_cast<const void*>(Object));
+
+				ExpandedObjects.Add(Object);
+				TSharedPtr<FJsonObject> Props = StructToJsonInternal(
+					Object->GetClass(), static_cast<const void*>(Object), nullptr, ExpandedObjects, Depth + 1, MaxDepth);
+				ExpandedObjects.Pop(EAllowShrinking::No);
+
 				if (Props.IsValid() && Props->Values.Num() > 0)
 				{
 					SubObj->SetObjectField(TEXT("properties"), Props);
@@ -1356,11 +2269,7 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 			// Clean up existing instanced sub-object before nulling
 			if (Property->HasAllPropertyFlags(CPF_InstancedReference))
 			{
-				UObject* Existing = ObjProp->GetObjectPropertyValue(ValuePtr);
-				if (Existing)
-				{
-					Existing->MarkAsGarbage();
-				}
+				RetireOwnedSubObject(ObjProp->GetObjectPropertyValue(ValuePtr), Outer);
 			}
 			ObjProp->SetObjectPropertyValue(ValuePtr, nullptr);
 			return true;
@@ -1371,49 +2280,118 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 	// Bool
 	if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Property))
 	{
-		BoolProp->SetPropertyValue(ValuePtr, JsonValue->AsBool());
+		bool BoolValue = false;
+		if (JsonValue->Type != EJson::Boolean || !JsonValue->TryGetBool(BoolValue))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Boolean"), JsonValue);
+			return false;
+		}
+
+		BoolProp->SetPropertyValue(ValuePtr, BoolValue);
 		return true;
 	}
 
 	// Int
 	if (const FIntProperty* IntProp = CastField<FIntProperty>(Property))
 	{
-		IntProp->SetPropertyValue(ValuePtr, static_cast<int32>(JsonValue->AsNumber()));
+		double NumericProbe = 0.0;
+		if (!GetNumericJsonProbe(JsonValue, NumericProbe))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Number"), JsonValue);
+			return false;
+		}
+
+		int32 IntValue = 0;
+		if (!FitsInt32(NumericProbe) || !TryGetIntegerJsonValue(JsonValue, NumericProbe, IntValue))
+		{
+			AddJsonRangeWarning(OutWarnings, Property, JsonValue);
+			return false;
+		}
+
+		IntProp->SetPropertyValue(ValuePtr, IntValue);
 		return true;
 	}
 
 	// Int64
 	if (const FInt64Property* Int64Prop = CastField<FInt64Property>(Property))
 	{
-		Int64Prop->SetPropertyValue(ValuePtr, static_cast<int64>(JsonValue->AsNumber()));
+		double NumericProbe = 0.0;
+		if (!GetNumericJsonProbe(JsonValue, NumericProbe))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Number"), JsonValue);
+			return false;
+		}
+
+		int64 Int64Value = 0;
+		if (!FitsInt64(NumericProbe) || !TryGetIntegerJsonValue(JsonValue, NumericProbe, Int64Value))
+		{
+			AddJsonRangeWarning(OutWarnings, Property, JsonValue);
+			return false;
+		}
+
+		Int64Prop->SetPropertyValue(ValuePtr, Int64Value);
 		return true;
 	}
 
 	// Float
 	if (const FFloatProperty* FloatProp = CastField<FFloatProperty>(Property))
 	{
-		FloatProp->SetPropertyValue(ValuePtr, static_cast<float>(JsonValue->AsNumber()));
+		double NumericProbe = 0.0;
+		if (!GetNumericJsonProbe(JsonValue, NumericProbe))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Number"), JsonValue);
+			return false;
+		}
+
+		if (!FitsFloat(NumericProbe))
+		{
+			AddJsonRangeWarning(OutWarnings, Property, JsonValue);
+			return false;
+		}
+
+		FloatProp->SetPropertyValue(ValuePtr, static_cast<float>(NumericProbe));
 		return true;
 	}
 
 	// Double
 	if (const FDoubleProperty* DoubleProp = CastField<FDoubleProperty>(Property))
 	{
-		DoubleProp->SetPropertyValue(ValuePtr, JsonValue->AsNumber());
+		double DoubleValue = 0.0;
+		if (!GetNumericJsonProbe(JsonValue, DoubleValue))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Number"), JsonValue);
+			return false;
+		}
+
+		DoubleProp->SetPropertyValue(ValuePtr, DoubleValue);
 		return true;
 	}
 
 	// FString
 	if (const FStrProperty* StrProp = CastField<FStrProperty>(Property))
 	{
-		StrProp->SetPropertyValue(ValuePtr, JsonValue->AsString());
+		FString StringValue;
+		if (JsonValue->Type != EJson::String || !JsonValue->TryGetString(StringValue))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), JsonValue);
+			return false;
+		}
+
+		StrProp->SetPropertyValue(ValuePtr, StringValue);
 		return true;
 	}
 
 	// FName
 	if (const FNameProperty* NameProp = CastField<FNameProperty>(Property))
 	{
-		NameProp->SetPropertyValue(ValuePtr, FName(*JsonValue->AsString()));
+		FString NameText;
+		if (JsonValue->Type != EJson::String || !JsonValue->TryGetString(NameText))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), JsonValue);
+			return false;
+		}
+
+		NameProp->SetPropertyValue(ValuePtr, FName(*NameText));
 		return true;
 	}
 
@@ -1433,33 +2411,18 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 	if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Property))
 	{
 		const UEnum* Enum = EnumProp->GetEnum();
-		int64 EnumValue = INDEX_NONE;
-		FString InputValue;
-
-		if (JsonValue->Type == EJson::Number)
+		if (Enum == nullptr)
 		{
-			EnumValue = static_cast<int64>(JsonValue->AsNumber());
-			InputValue = FString::Printf(TEXT("%lld"), static_cast<long long>(EnumValue));
-		}
-		else
-		{
-			InputValue = JsonValue->AsString();
-			EnumValue = Enum->GetValueByNameString(InputValue);
-		}
-
-		if (EnumValue == INDEX_NONE)
-		{
-			TArray<FString> ValidValues;
-			for (int32 Index = 0; Index < Enum->NumEnums() - 1; ++Index)
-			{
-				ValidValues.Add(Enum->GetNameStringByIndex(Index));
-			}
-
-			OutWarnings.Add(FString::Printf(
-				TEXT("Unknown enum value '%s' for %s. Valid: %s"),
-				*InputValue, *Enum->GetName(), *FString::Join(ValidValues, TEXT(", "))));
+			OutWarnings.Add(FString::Printf(TEXT("Enum property '%s' has no enum"), *Property->GetName()));
 			return false;
 		}
+
+		int64 EnumValue = 0;
+		if (!TryResolveEnumJsonValue(JsonValue, Property, Enum, EnumValue, OutWarnings))
+		{
+			return false;
+		}
+
 		FNumericProperty* UnderlyingProp = EnumProp->GetUnderlyingProperty();
 		UnderlyingProp->SetIntPropertyValue(ValuePtr, EnumValue);
 		return true;
@@ -1470,37 +2433,41 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 	{
 		if (const UEnum* Enum = ByteProp->GetIntPropertyEnum())
 		{
-			int64 EnumValue = INDEX_NONE;
-			FString InputValue;
-
-			if (JsonValue->Type == EJson::Number)
+			int64 EnumValue = 0;
+			if (!TryResolveEnumJsonValue(JsonValue, Property, Enum, EnumValue, OutWarnings))
 			{
-				EnumValue = static_cast<int64>(JsonValue->AsNumber());
-				InputValue = FString::Printf(TEXT("%lld"), static_cast<long long>(EnumValue));
-			}
-			else
-			{
-				InputValue = JsonValue->AsString();
-				EnumValue = Enum->GetValueByNameString(InputValue);
-			}
-
-			if (EnumValue == INDEX_NONE)
-			{
-				TArray<FString> ValidValues;
-				for (int32 Index = 0; Index < Enum->NumEnums() - 1; ++Index)
-				{
-					ValidValues.Add(Enum->GetNameStringByIndex(Index));
-				}
-
-				OutWarnings.Add(FString::Printf(
-					TEXT("Unknown enum value '%s' for %s. Valid: %s"),
-					*InputValue, *Enum->GetName(), *FString::Join(ValidValues, TEXT(", "))));
 				return false;
 			}
+
+			if (EnumValue < 0 || EnumValue > TNumericLimits<uint8>::Max())
+			{
+				AddEnumValueWarning(
+					OutWarnings, Enum, FString::Printf(TEXT("%lld"), static_cast<long long>(EnumValue)));
+				return false;
+			}
+
 			ByteProp->SetPropertyValue(ValuePtr, static_cast<uint8>(EnumValue));
 			return true;
 		}
-		ByteProp->SetPropertyValue(ValuePtr, static_cast<uint8>(JsonValue->AsNumber()));
+
+		double NumericProbe = 0.0;
+		if (!GetNumericJsonProbe(JsonValue, NumericProbe))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Number"), JsonValue);
+			return false;
+		}
+
+		if (!FitsUInt8(NumericProbe))
+		{
+			AddJsonRangeWarning(OutWarnings, Property, JsonValue);
+			return false;
+		}
+
+		// Byte values truncate toward zero for numbers and numeric strings alike; the byte accessor
+		// would round instead.
+		const uint8 ByteValue = static_cast<uint8>(NumericProbe);
+
+		ByteProp->SetPropertyValue(ValuePtr, ByteValue);
 		return true;
 	}
 
@@ -1538,16 +2505,25 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 					return false;
 				}
 
+				// Convert into a detached struct value first: a refused element must change nothing.
+				FTemporaryPropertyValue TempValue(Property);
 				bool bSuccess = true;
 				for (int32 i = 0; i < Fields.Num(); ++i)
 				{
-					void* FieldPtr = Fields[i]->ContainerPtrToValuePtr<void>(ValuePtr);
+					void* FieldPtr = Fields[i]->ContainerPtrToValuePtr<void>(TempValue.Get());
 					if (!JsonToProperty((*JsonArray)[i], Fields[i], FieldPtr, Outer, OutWarnings))
 					{
 						bSuccess = false;
 					}
 				}
-				return bSuccess;
+
+				if (!bSuccess)
+				{
+					return false;
+				}
+
+				StructProp->CopyCompleteValue(ValuePtr, TempValue.Get());
+				return true;
 			}
 		}
 		// ── End array-to-struct promotion ───────────────────────────────────────
@@ -1555,7 +2531,13 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 		// FGameplayTag - deserialize from tag string
 		if (StructProp->Struct == FGameplayTag::StaticStruct())
 		{
-			const FString TagString = JsonValue->AsString();
+			FString TagString;
+			if (JsonValue->Type != EJson::String || !JsonValue->TryGetString(TagString))
+			{
+				AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), JsonValue);
+				return false;
+			}
+
 			FGameplayTag* Tag = static_cast<FGameplayTag*>(ValuePtr);
 			if (TagString.IsEmpty())
 			{
@@ -1579,11 +2561,12 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 			const TArray<TSharedPtr<FJsonValue>>* JsonArray = nullptr;
 			if (!JsonValue->TryGetArray(JsonArray) || JsonArray == nullptr)
 			{
-				OutWarnings.Add(TEXT("Expected array for FGameplayTagContainer"));
+				AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Array"), JsonValue);
 				return false;
 			}
-			FGameplayTagContainer* Container = static_cast<FGameplayTagContainer*>(ValuePtr);
-			Container->Reset();
+
+			// Convert into a detached container first: a failing element must not touch the live value.
+			FGameplayTagContainer BuiltContainer;
 			bool bAllTagsValid = true;
 			for (const TSharedPtr<FJsonValue>& Element : *JsonArray)
 			{
@@ -1591,8 +2574,16 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 				{
 					continue;
 				}
-				const FString TagString = Element->AsString();
-				FGameplayTag Tag = FGameplayTag::RequestGameplayTag(FName(*TagString), false);
+
+				FString TagString;
+				if (Element->Type != EJson::String || !Element->TryGetString(TagString))
+				{
+					AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), Element);
+					bAllTagsValid = false;
+					continue;
+				}
+
+				const FGameplayTag Tag = FGameplayTag::RequestGameplayTag(FName(*TagString), false);
 				if (!Tag.IsValid())
 				{
 					OutWarnings.Add(FString::Printf(
@@ -1601,9 +2592,17 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 					bAllTagsValid = false;
 					continue;
 				}
-				Container->AddTag(Tag);
+
+				BuiltContainer.AddTag(Tag);
 			}
-			return bAllTagsValid;
+
+			if (!bAllTagsValid)
+			{
+				return false;
+			}
+
+			*static_cast<FGameplayTagContainer*>(ValuePtr) = MoveTemp(BuiltContainer);
+			return true;
 		}
 
 		// FInstancedStruct - deserialize with _struct_type discriminator
@@ -1640,9 +2639,52 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 		// FSoftObjectPath - deserialize from string path
 		if (StructProp->Struct == TBaseStructure<FSoftObjectPath>::Get())
 		{
+			FString PathString;
+			if (JsonValue->Type != EJson::String || !JsonValue->TryGetString(PathString))
+			{
+				AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), JsonValue);
+				return false;
+			}
+
 			FSoftObjectPath* SoftPath = static_cast<FSoftObjectPath*>(ValuePtr);
-			SoftPath->SetPath(JsonValue->AsString());
+			SoftPath->SetPath(PathString);
 			return true;
+		}
+
+		// Unreal text form for numeric structs: "(R=0.8,G=0.2,B=0.1,A=1)".
+		// The engine's own struct importer does not fail on malformed numeric fields (it zeroes them),
+		// so the text is parsed strictly instead of routed through FProperty::ImportText_Direct.
+		if (JsonValue->Type == EJson::String)
+		{
+			const bool bNumericStruct = IsNumericStructType(StructProp->Struct);
+			if (bNumericStruct)
+			{
+				FString StructText;
+				JsonValue->TryGetString(StructText);
+
+				FTemporaryPropertyValue TempValue(Property);
+				if (ImportNumericStructText(*StructText, StructProp, ValuePtr, TempValue.Get(), Outer, OutWarnings))
+				{
+					StructProp->CopyCompleteValue(ValuePtr, TempValue.Get());
+					return true;
+				}
+			}
+
+			if (bNumericStruct)
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct property '%s' (%s) expects a JSON object ({\"R\": 0.8, ...}) or the Unreal text form (\"(R=0.8,G=0.2,B=0.1,A=1)\")"),
+					*Property->GetName(),
+					*StructProp->Struct->GetName()));
+			}
+			else
+			{
+				OutWarnings.Add(FString::Printf(
+					TEXT("Struct property '%s' (%s) expects a JSON object; the Unreal text form is only supported for numeric structs"),
+					*Property->GetName(),
+					*StructProp->Struct->GetName()));
+			}
+			return false;
 		}
 
 		// Default: recursive struct deserialization from JSON object
@@ -1661,47 +2703,107 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 		const TArray<TSharedPtr<FJsonValue>>* JsonArray = nullptr;
 		if (!JsonValue->TryGetArray(JsonArray) || JsonArray == nullptr)
 		{
-			OutWarnings.Add(FString::Printf(TEXT("Expected array for property '%s'"), *Property->GetName()));
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Array"), JsonValue);
 			return false;
 		}
 
-		FScriptArrayHelper ArrayHelper(ArrayProp, ValuePtr);
+		// Stage with deferred retirement: the staging is seeded from the live value and therefore shares its
+		// sub-objects, so nothing may be marked garbage until the staged value is committed.
+		FTemporaryPropertyValue TempValue(Property);
+		FScriptArrayHelper TempHelper(ArrayProp, TempValue.Get());
 
-		// Clean up existing instanced sub-objects before resize
-		if (ArrayProp->Inner->HasAllPropertyFlags(CPF_InstancedReference))
+		bool bSuccess = true;
+		bool bRootStage = false;
 		{
-			if (const FObjectProperty* InnerObjProp = CastField<FObjectProperty>(ArrayProp->Inner))
+			FDeferredRetireScope DeferredScope;
+			bRootStage = DeferredScope.IsRoot();
+
+			// Seed from the live value so retained elements keep the members the JSON omits.
 			{
-				for (int32 i = 0; i < ArrayHelper.Num(); ++i)
+				FScriptArrayHelper LiveHelper(ArrayProp, ValuePtr);
+				const int32 LiveNum = LiveHelper.Num();
+				TempHelper.AddValues(LiveNum);
+				for (int32 Index = 0; Index < LiveNum; ++Index)
 				{
-					UObject* Existing = InnerObjProp->GetObjectPropertyValue(ArrayHelper.GetRawPtr(i));
-					if (Existing)
-					{
-						Existing->MarkAsGarbage();
-					}
+					ArrayProp->Inner->CopyCompleteValue(TempHelper.GetRawPtr(Index), LiveHelper.GetRawPtr(Index));
+				}
+			}
+
+			TempHelper.Resize(JsonArray->Num());
+
+			for (int32 Index = 0; Index < JsonArray->Num(); ++Index)
+			{
+				if (!JsonToProperty((*JsonArray)[Index], ArrayProp->Inner, TempHelper.GetRawPtr(Index), Outer, OutWarnings))
+				{
+					OutWarnings.Add(FString::Printf(
+						TEXT("Failed to deserialize element %d of array property '%s'"),
+						Index,
+						*Property->GetName()));
+					bSuccess = false;
 				}
 			}
 		}
 
-		const int32 OriginalNum = ArrayHelper.Num();
-		ArrayHelper.Resize(JsonArray->Num());
-		bool bSuccess = true;
-		for (int32 Index = 0; Index < JsonArray->Num(); ++Index)
-		{
-			if (!JsonToProperty((*JsonArray)[Index], ArrayProp->Inner, ArrayHelper.GetRawPtr(Index), Outer, OutWarnings))
-			{
-				OutWarnings.Add(FString::Printf(
-					TEXT("Failed to deserialize element %d of array property '%s'"),
-					Index,
-					*Property->GetName()));
-				bSuccess = false;
-			}
-		}
 		if (!bSuccess)
 		{
-			ArrayHelper.Resize(OriginalNum);
+			// Nothing the live value references may be retired; only sub-objects this staging created.
+			if (bRootStage)
+			{
+				TSet<const UObject*> LiveReferences;
+				TSet<UObject*> LiveOwnedInstanced;
+				CollectReachableObjectReferences(Property, ValuePtr, LiveReferences, LiveOwnedInstanced, Outer);
+
+				for (UObject* Created : DeferredRetirement.Created)
+				{
+					if (!LiveReferences.Contains(Created))
+					{
+						RetireOwnedSubObject(Created, Outer);
+					}
+				}
+			}
+			return false;
 		}
-		return bSuccess;
+
+		if (bRootStage)
+		{
+			// Commit: retire the direct owned instanced sub-objects the committed value no longer reaches.
+			TSet<const UObject*> CommittedReferences;
+			TSet<UObject*> CommittedOwnedInstanced;
+			CollectReachableObjectReferences(Property, TempValue.Get(), CommittedReferences, CommittedOwnedInstanced, Outer);
+
+			// Candidates are the direct owned instanced objects of the old value; the committed reachable set
+			// above protects everything it still reaches, so a child referenced from elsewhere on the owner
+			// survives even though the container no longer holds it.
+			TSet<const UObject*> LiveReferences;
+			TSet<UObject*> LiveOwnedInstanced;
+			CollectDirectObjectReferences(Property, ValuePtr, LiveReferences, LiveOwnedInstanced, Outer);
+
+			for (UObject* Owned : LiveOwnedInstanced)
+			{
+				if (!CommittedReferences.Contains(Owned))
+				{
+					RetireOwnedSubObject(Owned, Outer);
+				}
+			}
+
+			// Sub-objects this staging created but the committed value does not keep are leftovers.
+			for (UObject* Created : DeferredRetirement.Created)
+			{
+				if (!CommittedReferences.Contains(Created))
+				{
+					RetireOwnedSubObject(Created, Outer);
+				}
+			}
+		}
+
+		FScriptArrayHelper ArrayHelper(ArrayProp, ValuePtr);
+		ArrayHelper.EmptyValues();
+		ArrayHelper.AddValues(TempHelper.Num());
+		for (int32 Index = 0; Index < TempHelper.Num(); ++Index)
+		{
+			ArrayProp->Inner->CopyCompleteValue(ArrayHelper.GetRawPtr(Index), TempHelper.GetRawPtr(Index));
+		}
+		return true;
 	}
 
 	// Map property
@@ -1710,47 +2812,118 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 		const TSharedPtr<FJsonObject>* MapObj = nullptr;
 		if (!JsonValue->TryGetObject(MapObj) || MapObj == nullptr || !(*MapObj).IsValid())
 		{
-			OutWarnings.Add(FString::Printf(TEXT("Expected object for map property '%s'"), *Property->GetName()));
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("Object"), JsonValue);
 			return false;
 		}
 
-		FScriptMapHelper MapHelper(MapProp, ValuePtr);
+		// Stage with deferred retirement: nothing may be marked garbage until the staged map is committed.
+		FTemporaryPropertyValue TempValue(Property);
+		FScriptMapHelper TempHelper(MapProp, TempValue.Get());
 
-		// Clean up existing instanced sub-objects before clearing map
-		if (MapProp->ValueProp->HasAllPropertyFlags(CPF_InstancedReference))
+		bool bSuccess = true;
+		bool bRootStage = false;
 		{
-			if (const FObjectProperty* ValueObjProp = CastField<FObjectProperty>(MapProp->ValueProp))
+			FDeferredRetireScope DeferredScope;
+			bRootStage = DeferredScope.IsRoot();
+
+			for (const auto& MapPair : (*MapObj)->Values)
 			{
-				for (int32 i = 0; i < MapHelper.GetMaxIndex(); ++i)
+				const FString KeyString = CortexEngineCompat::JsonKeyToString(MapPair.Key);
+				const int32 NewIndex = TempHelper.AddDefaultValue_Invalid_NeedsRehash();
+
+				// Import key from string
+				void* KeyPtr = TempHelper.GetKeyPtr(NewIndex);
+				if (MapProp->KeyProp->ImportText_Direct(*KeyString, KeyPtr, nullptr, PPF_None) == nullptr)
 				{
-					if (MapHelper.IsValidIndex(i))
+					OutWarnings.Add(FString::Printf(
+						TEXT("Map property '%s' cannot parse key '%s' as %s"),
+						*Property->GetName(),
+						*KeyString,
+						*MapProp->KeyProp->GetClass()->GetName()));
+					bSuccess = false;
+					continue;
+				}
+
+				// Import value
+				void* MapValuePtr = TempHelper.GetValuePtr(NewIndex);
+				if (!JsonToProperty(MapPair.Value, MapProp->ValueProp, MapValuePtr, Outer, OutWarnings))
+				{
+					OutWarnings.Add(FString::Printf(
+						TEXT("Failed to deserialize value for key '%s' of map property '%s'"),
+						*KeyString,
+						*Property->GetName()));
+					bSuccess = false;
+				}
+			}
+
+			TempHelper.Rehash();
+		}
+
+		if (!bSuccess)
+		{
+			// Nothing the live value references may be retired; only sub-objects this staging created.
+			if (bRootStage)
+			{
+				TSet<const UObject*> LiveReferences;
+				TSet<UObject*> LiveOwnedInstanced;
+				CollectReachableObjectReferences(Property, ValuePtr, LiveReferences, LiveOwnedInstanced, Outer);
+
+				for (UObject* Created : DeferredRetirement.Created)
+				{
+					if (!LiveReferences.Contains(Created))
 					{
-						UObject* Existing = ValueObjProp->GetObjectPropertyValue(MapHelper.GetValuePtr(i));
-						if (Existing)
-						{
-							Existing->MarkAsGarbage();
-						}
+						RetireOwnedSubObject(Created, Outer);
 					}
+				}
+			}
+			return false;
+		}
+
+		if (bRootStage)
+		{
+			// Commit: retire the direct owned instanced sub-objects the committed value no longer reaches.
+			TSet<const UObject*> CommittedReferences;
+			TSet<UObject*> CommittedOwnedInstanced;
+			CollectReachableObjectReferences(Property, TempValue.Get(), CommittedReferences, CommittedOwnedInstanced, Outer);
+
+			// Candidates are the direct owned instanced objects of the old value; the committed reachable set
+			// above protects everything it still reaches, so a child referenced from elsewhere on the owner
+			// survives even though the container no longer holds it.
+			TSet<const UObject*> LiveReferences;
+			TSet<UObject*> LiveOwnedInstanced;
+			CollectDirectObjectReferences(Property, ValuePtr, LiveReferences, LiveOwnedInstanced, Outer);
+
+			for (UObject* Owned : LiveOwnedInstanced)
+			{
+				if (!CommittedReferences.Contains(Owned))
+				{
+					RetireOwnedSubObject(Owned, Outer);
+				}
+			}
+
+			// Sub-objects this staging created but the committed value does not keep are leftovers.
+			for (UObject* Created : DeferredRetirement.Created)
+			{
+				if (!CommittedReferences.Contains(Created))
+				{
+					RetireOwnedSubObject(Created, Outer);
 				}
 			}
 		}
 
+		FScriptMapHelper MapHelper(MapProp, ValuePtr);
 		MapHelper.EmptyValues();
-
-		for (const auto& MapPair : (*MapObj)->Values)
+		for (int32 Index = 0; Index < TempHelper.GetMaxIndex(); ++Index)
 		{
-			int32 NewIndex = MapHelper.AddDefaultValue_Invalid_NeedsRehash();
+			if (!TempHelper.IsValidIndex(Index))
+			{
+				continue;
+			}
 
-			// Import key from string
-			void* KeyPtr = MapHelper.GetKeyPtr(NewIndex);
-			const FString KeyString = CortexEngineCompat::JsonKeyToString(MapPair.Key);
-			MapProp->KeyProp->ImportText_Direct(*KeyString, KeyPtr, nullptr, PPF_None);
-
-			// Import value
-			void* MapValuePtr = MapHelper.GetValuePtr(NewIndex);
-			JsonToProperty(MapPair.Value, MapProp->ValueProp, MapValuePtr, Outer, OutWarnings);
+			const int32 NewIndex = MapHelper.AddDefaultValue_Invalid_NeedsRehash();
+			MapProp->KeyProp->CopyCompleteValue(MapHelper.GetKeyPtr(NewIndex), TempHelper.GetKeyPtr(Index));
+			MapProp->ValueProp->CopyCompleteValue(MapHelper.GetValuePtr(NewIndex), TempHelper.GetValuePtr(Index));
 		}
-
 		MapHelper.Rehash();
 		return true;
 	}
@@ -1758,9 +2931,16 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 	// Soft object property
 	if (CastField<FSoftObjectProperty>(Property) != nullptr)
 	{
-		const FString ObjectPath = JsonValue->AsString();
+		FString ObjectPath;
+		if (JsonValue->Type != EJson::String || !JsonValue->TryGetString(ObjectPath))
+		{
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), JsonValue);
+			return false;
+		}
 
-		if (!ObjectPath.IsEmpty())
+		// The Editor's text export writes None for a null reference; accept it like an empty path.
+		const bool bClearsReference = ObjectPath.IsEmpty() || ObjectPath.Equals(TEXT("None"), ESearchCase::CaseSensitive);
+		if (!bClearsReference)
 		{
 			// Fast path: object already loaded (engine CDOs, /Script/ objects).
 			UObject* FoundObject = StaticFindObject(UObject::StaticClass(), nullptr, *ObjectPath);
@@ -1771,31 +2951,51 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 				if (!FPackageName::IsValidLongPackageName(PackageName)
 					|| (!FindPackage(nullptr, *PackageName) && !FPackageName::DoesPackageExist(PackageName)))
 				{
-					OutWarnings.Add(FString::Printf(TEXT("Package not found for soft object '%s'"), *ObjectPath));
+					OutWarnings.Add(FString::Printf(
+						TEXT("Package not found for soft object '%s' (property '%s'); accepted values are a full object path, an empty string, JSON null, or \"None\""),
+						*ObjectPath, *Property->GetName()));
 					return false;
 				}
 			}
 		}
 
 		FSoftObjectPtr* SoftPtr = reinterpret_cast<FSoftObjectPtr*>(ValuePtr);
-		*SoftPtr = FSoftObjectPath(ObjectPath);
+		*SoftPtr = bClearsReference ? FSoftObjectPtr() : FSoftObjectPtr(FSoftObjectPath(ObjectPath));
 		return true;
 	}
 
 	// Object property — instanced sub-object path
 	if (const FObjectProperty* ObjProp = CastField<FObjectProperty>(Property))
 	{
+		// A null reference is JSON null, the empty string or the Editor's own text form "None"; the
+		// last one also clears an instanced reference instead of failing the string type check.
+		if (JsonValue->Type == EJson::String)
+		{
+			FString ClearedPath;
+			JsonValue->TryGetString(ClearedPath);
+			if (ClearedPath.IsEmpty() || ClearedPath.Equals(TEXT("None"), ESearchCase::CaseSensitive))
+			{
+				if (Property->HasAllPropertyFlags(CPF_InstancedReference))
+				{
+					RetireOwnedSubObject(ObjProp->GetObjectPropertyValue(ValuePtr), Outer);
+				}
+				ObjProp->SetObjectPropertyValue(ValuePtr, nullptr);
+				return true;
+			}
+		}
+
 		if (Property->HasAllPropertyFlags(CPF_InstancedReference) && JsonValue->Type == EJson::Object)
 		{
 			return JsonToInstancedSubObject(JsonValue, ObjProp, ValuePtr, Outer, OutWarnings);
 		}
 
-		// Existing asset-reference path (unchanged)
-		const FString ObjectPath = JsonValue->AsString();
-		if (ObjectPath.IsEmpty())
+		// Asset-reference path. A string is the non-instanced reference representation; a number, boolean
+		// or object cannot address the property and must not silently clear it.
+		FString ObjectPath;
+		if (JsonValue->Type != EJson::String || !JsonValue->TryGetString(ObjectPath))
 		{
-			ObjProp->SetObjectPropertyValue(ValuePtr, nullptr);
-			return true;
+			AddJsonTypeMismatchWarning(OutWarnings, Property, TEXT("String"), JsonValue);
+			return false;
 		}
 
 		// Fast path: object already loaded (engine CDOs, /Script/ objects)
@@ -1806,14 +3006,15 @@ bool FCortexSerializer::JsonToProperty(const TSharedPtr<FJsonValue>& JsonValue, 
 			return true;
 		}
 
-		// Guard against SkipPackage warnings for non-existent or invalid packages.
-		// Check IsValidLongPackageName first to skip DoesPackageExist for non-path values
-		// (e.g., bare numbers like "123" from type-mismatched JSON).
+		// Guard against SkipPackage warnings for non-existent or invalid packages. A string that is not a
+		// valid long package path is refused before DoesPackageExist can warn about it.
 		const FString PkgName = FPackageName::ObjectPathToPackageName(ObjectPath);
 		if (!FPackageName::IsValidLongPackageName(PkgName)
 			|| (!FindPackage(nullptr, *PkgName) && !FPackageName::DoesPackageExist(PkgName)))
 		{
-			OutWarnings.Add(FString::Printf(TEXT("Package not found for object '%s'"), *ObjectPath));
+			OutWarnings.Add(FString::Printf(
+				TEXT("Package not found for object '%s' (property '%s'); accepted values are a full object path, an empty string, JSON null, or \"None\""),
+				*ObjectPath, *Property->GetName()));
 			return false;
 		}
 
@@ -1882,22 +3083,31 @@ bool FCortexSerializer::JsonToInstancedSubObject(const TSharedPtr<FJsonValue>& J
 		return false;
 	}
 
-	// Clean up existing sub-object
-	UObject* Existing = ObjProp->GetObjectPropertyValue(ValuePtr);
-	if (Existing)
-	{
-		Existing->MarkAsGarbage();
-	}
-
-	// Create new sub-object
+	// Convert the new sub-object before touching the live value: a failing property must not retire
+	// the sub-object that is currently installed.
 	UObject* NewSubObj = NewObject<UObject>(Outer, ResolvedClass);
+	if (FDeferredRetireScope::IsDeferring())
+	{
+		DeferredRetirement.Created.Add(NewSubObj);
+	}
 
 	// Deserialize properties if provided
 	const TSharedPtr<FJsonObject>* PropertiesObj = nullptr;
 	if ((*JsonObj)->TryGetObjectField(TEXT("properties"), PropertiesObj) && PropertiesObj && (*PropertiesObj).IsValid())
 	{
-		JsonToStruct(*PropertiesObj, ResolvedClass, NewSubObj, Outer, OutWarnings);
+		if (!JsonToStruct(*PropertiesObj, ResolvedClass, NewSubObj, Outer, OutWarnings))
+		{
+			OutWarnings.Add(FString::Printf(
+				TEXT("Failed to deserialize properties of instanced sub-object '%s' for property '%s'"),
+				*ResolvedClass->GetName(),
+				*ObjProp->GetName()));
+			RetireOwnedSubObject(NewSubObj, Outer);
+			return false;
+		}
 	}
+
+	// Clean up existing sub-object
+	RetireOwnedSubObject(ObjProp->GetObjectPropertyValue(ValuePtr), Outer);
 
 	ObjProp->SetObjectPropertyValue(ValuePtr, NewSubObj);
 	return true;

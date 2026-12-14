@@ -1,10 +1,12 @@
 #include "Operations/CortexMaterialParamOps.h"
 #include "Operations/CortexMaterialAssetOps.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInterface.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "ScopedTransaction.h"
 
 FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJsonObject>& Params)
 {
@@ -15,26 +17,11 @@ FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJ
 			CortexErrorCodes::InvalidField, TEXT("Missing required param: asset_path"));
 	}
 
-	// Try loading as material first, then as instance
-	UMaterialInterface* MaterialInterface = nullptr;
 	FCortexCommandResult LoadError;
-
-	UMaterial* Material = FCortexMaterialAssetOps::LoadMaterial(AssetPath, LoadError);
-	if (Material)
+	UMaterialInterface* MaterialInterface = FCortexMaterialAssetOps::LoadMaterialInterface(AssetPath, LoadError);
+	if (MaterialInterface == nullptr)
 	{
-		MaterialInterface = Material;
-	}
-	else
-	{
-		UMaterialInstanceConstant* Instance = FCortexMaterialAssetOps::LoadInstance(AssetPath, LoadError);
-		if (Instance)
-		{
-			MaterialInterface = Instance;
-		}
-		else
-		{
-			return LoadError;
-		}
+		return LoadError;
 	}
 
 	// Get all parameter info
@@ -50,7 +37,7 @@ FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJ
 	TArray<FGuid> TextureGuids;
 	MaterialInterface->GetAllTextureParameterInfo(TextureInfos, TextureGuids);
 
-	UMaterialInstanceConstant* Instance = Cast<UMaterialInstanceConstant>(MaterialInterface);
+	UMaterialInstance* Instance = Cast<UMaterialInstance>(MaterialInterface);
 	bool bIsInstance = (Instance != nullptr);
 
 	// Build scalar array with full metadata
@@ -70,13 +57,34 @@ FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJ
 
 		if (bIsInstance)
 		{
-			float CurrentValue = 0.0f;
-			bool bOverridden = Instance->GetScalarParameterValue(Info, CurrentValue);
+			FMaterialParameterMetadata OwnValue;
+			const bool bOverridden =
+				Instance->GetParameterOverrideValue(EMaterialParameterType::Scalar, Info, OwnValue);
 			Entry->SetBoolField(TEXT("is_overridden"), bOverridden);
+
+			float OwnScalar = 0.0f;
 			if (bOverridden)
 			{
-				Entry->SetNumberField(TEXT("current_value"), CurrentValue);
+				OwnScalar = OwnValue.Value.AsScalar();
+				Entry->SetNumberField(TEXT("current_value"), OwnScalar);
 			}
+
+			bool bHasParent = false;
+			float ParentValue = 0.0f;
+			if (Instance->Parent != nullptr)
+			{
+				bHasParent = Instance->Parent->GetScalarParameterValue(Info, ParentValue);
+			}
+			if (bHasParent)
+			{
+				Entry->SetNumberField(TEXT("parent_value"), ParentValue);
+			}
+			else
+			{
+				Entry->SetField(TEXT("parent_value"), MakeShared<FJsonValueNull>());
+			}
+			Entry->SetNumberField(TEXT("effective_value"),
+				bOverridden ? OwnScalar : (bHasParent ? ParentValue : DefaultValue));
 		}
 
 		ScalarArray.Add(MakeShared<FJsonValueObject>(Entry));
@@ -104,18 +112,45 @@ FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJ
 
 		if (bIsInstance)
 		{
-			FLinearColor CurrentValue;
-			bool bOverridden = Instance->GetVectorParameterValue(Info, CurrentValue);
+			FMaterialParameterMetadata OwnValue;
+			const bool bOverridden =
+				Instance->GetParameterOverrideValue(EMaterialParameterType::Vector, Info, OwnValue);
 			Entry->SetBoolField(TEXT("is_overridden"), bOverridden);
+
+			auto ColorArray = [](const FLinearColor& Color)
+			{
+				TArray<TSharedPtr<FJsonValue>> Values;
+				Values.Add(MakeShared<FJsonValueNumber>(Color.R));
+				Values.Add(MakeShared<FJsonValueNumber>(Color.G));
+				Values.Add(MakeShared<FJsonValueNumber>(Color.B));
+				Values.Add(MakeShared<FJsonValueNumber>(Color.A));
+				return Values;
+			};
+
+			FLinearColor OwnColor = FLinearColor::Transparent;
 			if (bOverridden)
 			{
-				TArray<TSharedPtr<FJsonValue>> CurrentArray;
-				CurrentArray.Add(MakeShared<FJsonValueNumber>(CurrentValue.R));
-				CurrentArray.Add(MakeShared<FJsonValueNumber>(CurrentValue.G));
-				CurrentArray.Add(MakeShared<FJsonValueNumber>(CurrentValue.B));
-				CurrentArray.Add(MakeShared<FJsonValueNumber>(CurrentValue.A));
-				Entry->SetArrayField(TEXT("current_value"), CurrentArray);
+				OwnColor = OwnValue.Value.AsLinearColor();
+				Entry->SetArrayField(TEXT("current_value"), ColorArray(OwnColor));
 			}
+
+			bool bHasParent = false;
+			FLinearColor ParentColor = FLinearColor::Transparent;
+			if (Instance->Parent != nullptr)
+			{
+				bHasParent = Instance->Parent->GetVectorParameterValue(Info, ParentColor);
+			}
+			if (bHasParent)
+			{
+				Entry->SetArrayField(TEXT("parent_value"), ColorArray(ParentColor));
+			}
+			else
+			{
+				Entry->SetField(TEXT("parent_value"), MakeShared<FJsonValueNull>());
+			}
+			const FLinearColor EffectiveColor =
+				bOverridden ? OwnColor : (bHasParent ? ParentColor : DefaultValue);
+			Entry->SetArrayField(TEXT("effective_value"), ColorArray(EffectiveColor));
 		}
 
 		VectorArray.Add(MakeShared<FJsonValueObject>(Entry));
@@ -145,12 +180,48 @@ FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJ
 
 		if (bIsInstance)
 		{
-			UTexture* CurrentTexture = nullptr;
-			bool bOverridden = Instance->GetTextureParameterValue(Info, CurrentTexture);
+			FMaterialParameterMetadata OwnValue;
+			const bool bOverridden =
+				Instance->GetParameterOverrideValue(EMaterialParameterType::Texture, Info, OwnValue);
 			Entry->SetBoolField(TEXT("is_overridden"), bOverridden);
-			if (bOverridden && CurrentTexture)
+
+			UTexture* OwnTexture = bOverridden ? OwnValue.Value.Texture : nullptr;
+			if (bOverridden)
 			{
-				Entry->SetStringField(TEXT("current_value"), CurrentTexture->GetPathName());
+				Entry->SetStringField(TEXT("current_value"),
+					OwnTexture != nullptr ? OwnTexture->GetPathName() : FString());
+			}
+
+			bool bHasParent = false;
+			UTexture* ParentTexture = nullptr;
+			if (Instance->Parent != nullptr)
+			{
+				bHasParent = Instance->Parent->GetTextureParameterValue(Info, ParentTexture);
+			}
+			if (bHasParent)
+			{
+				Entry->SetStringField(TEXT("parent_value"),
+					ParentTexture != nullptr ? ParentTexture->GetPathName() : FString());
+			}
+			else
+			{
+				Entry->SetField(TEXT("parent_value"), MakeShared<FJsonValueNull>());
+			}
+
+			if (bOverridden)
+			{
+				Entry->SetStringField(TEXT("effective_value"),
+					OwnTexture != nullptr ? OwnTexture->GetPathName() : FString());
+			}
+			else if (bHasParent)
+			{
+				Entry->SetStringField(TEXT("effective_value"),
+					ParentTexture != nullptr ? ParentTexture->GetPathName() : FString());
+			}
+			else
+			{
+				Entry->SetStringField(TEXT("effective_value"),
+					DefaultTexture != nullptr ? DefaultTexture->GetPathName() : FString());
 			}
 		}
 
@@ -179,13 +250,35 @@ FCortexCommandResult FCortexMaterialParamOps::ListParameters(const TSharedPtr<FJ
 
 		if (bIsInstance)
 		{
-			bool CurrentValue = false;
-			bool bOverridden = Instance->GetStaticSwitchParameterValue(Info, CurrentValue, OutGuid);
+			FMaterialParameterMetadata OwnValue;
+			const bool bOverridden =
+				Instance->GetParameterOverrideValue(EMaterialParameterType::StaticSwitch, Info, OwnValue);
 			Entry->SetBoolField(TEXT("is_overridden"), bOverridden);
+
+			bool OwnSwitch = false;
 			if (bOverridden)
 			{
-				Entry->SetBoolField(TEXT("current_value"), CurrentValue);
+				OwnSwitch = OwnValue.Value.AsStaticSwitch();
+				Entry->SetBoolField(TEXT("current_value"), OwnSwitch);
 			}
+
+			bool bHasParent = false;
+			bool ParentSwitch = false;
+			FGuid ParentGuid;
+			if (Instance->Parent != nullptr)
+			{
+				bHasParent = Instance->Parent->GetStaticSwitchParameterValue(Info, ParentSwitch, ParentGuid);
+			}
+			if (bHasParent)
+			{
+				Entry->SetBoolField(TEXT("parent_value"), ParentSwitch);
+			}
+			else
+			{
+				Entry->SetField(TEXT("parent_value"), MakeShared<FJsonValueNull>());
+			}
+			Entry->SetBoolField(TEXT("effective_value"),
+				bOverridden ? OwnSwitch : (bHasParent ? ParentSwitch : DefaultValue));
 		}
 
 		StaticSwitchArray.Add(MakeShared<FJsonValueObject>(Entry));
@@ -219,26 +312,11 @@ FCortexCommandResult FCortexMaterialParamOps::GetParameter(const TSharedPtr<FJso
 			TEXT("Missing required params: asset_path and parameter_name"));
 	}
 
-	// Try loading as material first, then as instance
-	UMaterialInterface* MaterialInterface = nullptr;
 	FCortexCommandResult LoadError;
-
-	UMaterial* Material = FCortexMaterialAssetOps::LoadMaterial(AssetPath, LoadError);
-	if (Material)
+	UMaterialInterface* MaterialInterface = FCortexMaterialAssetOps::LoadMaterialInterface(AssetPath, LoadError);
+	if (MaterialInterface == nullptr)
 	{
-		MaterialInterface = Material;
-	}
-	else
-	{
-		UMaterialInstanceConstant* Instance = FCortexMaterialAssetOps::LoadInstance(AssetPath, LoadError);
-		if (Instance)
-		{
-			MaterialInterface = Instance;
-		}
-		else
-		{
-			return LoadError;
-		}
+		return LoadError;
 	}
 
 	FName ParamName(*ParameterName);
@@ -357,21 +435,39 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameter(const TSharedPtr<FJso
 		}
 	}
 
+	// Refusals below leave the transaction empty, so it records nothing. Instances saved by create_instance
+	// are not transactional, and Modify() records nothing without the flag.
+	FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Set Material Parameter")), !FCortexCommandRouter::IsInBatch());
+	Instance->SetFlags(RF_Transactional);
+
 	if (ParameterType == TEXT("scalar"))
 	{
+		if (!Params->HasField(TEXT("value")))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField, TEXT("Missing required param: value"));
+		}
+
 		double Value = 0.0;
 		if (!Params->TryGetNumberField(TEXT("value"), Value))
 		{
 			return FCortexCommandRouter::Error(
-				CortexErrorCodes::InvalidParameter, TEXT("Missing or invalid scalar value"));
+				CortexErrorCodes::InvalidParameter, TEXT("Scalar value must be a number"));
 		}
 
+		Instance->Modify();
 		Instance->SetScalarParameterValueEditorOnly(ParamName, static_cast<float>(Value));
 		Instance->PostEditChange();
 		Instance->MarkPackageDirty();
 	}
 	else if (ParameterType == TEXT("vector"))
 	{
+		if (!Params->HasField(TEXT("value")))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField, TEXT("Missing required param: value"));
+		}
+
 		FLinearColor Color = FLinearColor::Transparent;
 		bool bParsedColor = false;
 
@@ -405,20 +501,27 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameter(const TSharedPtr<FJso
 		{
 			return FCortexCommandRouter::Error(
 				CortexErrorCodes::InvalidParameter,
-				TEXT("Missing or invalid vector value (expects [R, G, B, A] or {R,G,B,A})"));
+				TEXT("Vector value must be [R, G, B, A] or {R,G,B,A}"));
 		}
 
+		Instance->Modify();
 		Instance->SetVectorParameterValueEditorOnly(ParamName, Color);
 		Instance->PostEditChange();
 		Instance->MarkPackageDirty();
 	}
 	else if (ParameterType == TEXT("texture"))
 	{
+		if (!Params->HasField(TEXT("value")))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField, TEXT("Missing required param: value"));
+		}
+
 		FString TexturePath;
 		if (!Params->TryGetStringField(TEXT("value"), TexturePath))
 		{
 			return FCortexCommandRouter::Error(
-				CortexErrorCodes::InvalidParameter, TEXT("Missing texture path"));
+				CortexErrorCodes::InvalidParameter, TEXT("Texture value must be an asset path string"));
 		}
 
 		UTexture* Texture = nullptr;
@@ -442,6 +545,7 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameter(const TSharedPtr<FJso
 			}
 		}
 
+		Instance->Modify();
 		Instance->SetTextureParameterValueEditorOnly(ParamName, Texture);
 		Instance->PostEditChange();
 		Instance->MarkPackageDirty();
@@ -482,8 +586,19 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameters(const TSharedPtr<FJs
 		return LoadError;
 	}
 
+	if (ParametersArray->IsEmpty())
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("parameters must contain at least one entry"));
+	}
+
+	// One undo step for every parameter this call sets.
+	FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Set Material Parameters")), !FCortexCommandRouter::IsInBatch());
+
 	int32 SuccessCount = 0;
 	TArray<FString> Errors;
+	FString FirstErrorCode;
 
 	for (const TSharedPtr<FJsonValue>& ParamValue : *ParametersArray)
 	{
@@ -491,6 +606,10 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameters(const TSharedPtr<FJs
 		if (!ParamValue->TryGetObject(ParamObj))
 		{
 			Errors.Add(TEXT("Invalid parameter object in array"));
+			if (FirstErrorCode.IsEmpty())
+			{
+				FirstErrorCode = CortexErrorCodes::InvalidField;
+			}
 			continue;
 		}
 
@@ -513,6 +632,10 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameters(const TSharedPtr<FJs
 		{
 			Errors.Add(FString::Printf(TEXT("%s: %s"),
 				*Result.ErrorCode, *Result.ErrorMessage));
+			if (FirstErrorCode.IsEmpty())
+			{
+				FirstErrorCode = Result.ErrorCode;
+			}
 		}
 	}
 
@@ -528,6 +651,14 @@ FCortexCommandResult FCortexMaterialParamOps::SetParameters(const TSharedPtr<FJs
 			ErrorsArray.Add(MakeShared<FJsonValueString>(Error));
 		}
 		Data->SetArrayField(TEXT("errors"), ErrorsArray);
+	}
+
+	if (SuccessCount == 0)
+	{
+		return FCortexCommandRouter::Error(
+			FirstErrorCode,
+			FString::Printf(TEXT("No parameters were set (%d failed)"), Errors.Num()),
+			Data);
 	}
 
 	return FCortexCommandRouter::Success(Data);
@@ -557,11 +688,16 @@ FCortexCommandResult FCortexMaterialParamOps::ResetParameter(const TSharedPtr<FJ
 	FName ParamName(*ParameterName);
 	bool bFound = false;
 
+	// Refusals below leave the transaction empty, so it records nothing.
+	FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Reset Material Parameter")), !FCortexCommandRouter::IsInBatch());
+	Instance->SetFlags(RF_Transactional);
+
 	// Try removing from scalar parameters
 	for (int32 i = Instance->ScalarParameterValues.Num() - 1; i >= 0; --i)
 	{
 		if (Instance->ScalarParameterValues[i].ParameterInfo.Name == ParamName)
 		{
+			Instance->Modify();
 			Instance->ScalarParameterValues.RemoveAt(i);
 			bFound = true;
 			break;
@@ -575,6 +711,7 @@ FCortexCommandResult FCortexMaterialParamOps::ResetParameter(const TSharedPtr<FJ
 		{
 			if (Instance->VectorParameterValues[i].ParameterInfo.Name == ParamName)
 			{
+				Instance->Modify();
 				Instance->VectorParameterValues.RemoveAt(i);
 				bFound = true;
 				break;
@@ -589,6 +726,7 @@ FCortexCommandResult FCortexMaterialParamOps::ResetParameter(const TSharedPtr<FJ
 		{
 			if (Instance->TextureParameterValues[i].ParameterInfo.Name == ParamName)
 			{
+				Instance->Modify();
 				Instance->TextureParameterValues.RemoveAt(i);
 				bFound = true;
 				break;

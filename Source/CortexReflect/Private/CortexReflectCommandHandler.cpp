@@ -1,5 +1,4 @@
 #include "CortexReflectCommandHandler.h"
-#include "CortexCommandContract.h"
 #include "CortexCommandRouter.h"
 #include "Operations/CortexReflectOps.h"
 #include "Operations/CortexReflectDependencyGraphOps.h"
@@ -19,13 +18,6 @@ FCortexCommandResult FCortexReflectCommandHandler::Execute(
 	FDeferredResponseCallback DeferredCallback)
 {
 	(void)DeferredCallback;
-
-	static const TArray<FCortexCommandInfo> Infos = ReflectCommandInfos();
-	FCortexCommandResult ContractError;
-	if (!FCortexCommandContract::ValidateDeclaredParams(Infos, Command, Params, ContractError))
-	{
-		return ContractError;
-	}
 
 	if (Command == TEXT("find_usages"))
 	{
@@ -115,6 +107,7 @@ TArray<FCortexCommandInfo> ReflectCommandInfos()
 	return {
 		FCortexCommandInfo{ TEXT("class_hierarchy"), TEXT("Get class inheritance tree") }
 			.Required(TEXT("root"), TEXT("string"), TEXT("Root class name or Blueprint asset path"))
+			.Optional(TEXT("class_name"), TEXT("string"), TEXT("Alias for root"))
 			.Optional(TEXT("depth"), TEXT("number"), TEXT("Maximum inheritance depth to traverse"))
 			.Optional(TEXT("include_blueprint"), TEXT("boolean"), TEXT("Include Blueprint-derived classes"))
 			.Optional(TEXT("include_engine"), TEXT("boolean"), TEXT("Include engine classes"))
@@ -125,22 +118,30 @@ TArray<FCortexCommandInfo> ReflectCommandInfos()
 		FCortexCommandInfo{ TEXT("class_detail"), TEXT("Get detailed info for a single class") }
 			.Required(TEXT("class_name"), TEXT("string"), TEXT("Class name or Blueprint asset path"))
 			.Optional(TEXT("include_inherited"), TEXT("boolean"), TEXT("Include inherited members in the response"))
+			.Optional(TEXT("root"), TEXT("string"), TEXT("Alias for class_name"))
 			.Optional(TEXT("detail"), TEXT("string"), TEXT("Detail level: 'summary' (identity/parent/routing only) or 'full' (default); any other value is refused")),
 		FCortexCommandInfo{ TEXT("find_overrides"), TEXT("Find Blueprint overrides of a class") }
 			.Required(TEXT("class_name"), TEXT("string"), TEXT("Base class to inspect for overrides"))
+			.Optional(TEXT("root"), TEXT("string"), TEXT("Alias for class_name"))
 			.Optional(TEXT("depth"), TEXT("number"), TEXT("Inheritance depth to search"))
 			.Optional(TEXT("limit"), TEXT("number"), TEXT("Maximum overrides to return"))
 			.Optional(TEXT("path_prefixes"), TEXT("array"), TEXT("Interface classes only: mounted content folders searched for implementing Blueprints (default /Game)")),
-		FCortexCommandInfo{ TEXT("find_usages"), TEXT("Find cross-references to a symbol") }
+		FCortexCommandInfo{ TEXT("find_usages"), TEXT("Find cross-references to a symbol. Variable, function and multicast-delegate references are matched by the member's resolved owning class, never by name alone; Property Access paths in Animation Blueprints are resolved and reported as call/read references with their path. Delegate nodes report bind/unbind/clear/call member usages; usage_counts separates member usages from cast/spawn/SCS type references, which include_type_references=false excludes") }
 			.Required(TEXT("symbol"), TEXT("string"), TEXT("Symbol name to search for"))
-			.Optional(TEXT("class_name"), TEXT("string"), TEXT("Restrict search to a class context"))
+			.Required(TEXT("class_name"), TEXT("string"), TEXT("Owning class whose symbol is searched"))
 			.Optional(TEXT("scope"), TEXT("string"), TEXT("Search scope"))
-			.Optional(TEXT("deep_scan"), TEXT("boolean"), TEXT("Scan Blueprint bytecode for references"))
+			.Optional(TEXT("deep_scan"), TEXT("boolean"), TEXT("Load and inspect unloaded Blueprint candidates (default false; skipped candidates are reported in not_scanned)"))
 			.Optional(TEXT("path_filter"), TEXT("string"), TEXT("Restrict matches to a path prefix"))
 			.Optional(TEXT("limit"), TEXT("number"), TEXT("Maximum usage results to return"))
-			.Optional(TEXT("max_blueprints"), TEXT("number"), TEXT("Maximum Blueprints to inspect during deep scans")),
+			.Optional(TEXT("max_blueprints"), TEXT("number"), TEXT("Maximum candidate Blueprints to inspect in any scan mode (default 50); unscanned candidates are reported in not_scanned"))
+			.Optional(TEXT("not_scanned_limit"), TEXT("number"), TEXT("Maximum unscanned asset paths to list in not_scanned.paths (default 20; not_scanned.count is always the full number)"))
+			.Optional(TEXT("include_type_references"), TEXT("boolean"), TEXT("Include cast, spawn and SCS-component type references (default true); usage_counts always separates member usages from type references"))
+			.StrictParams(),
 		FCortexCommandInfo{ TEXT("search"), TEXT("Search classes by pattern") }
 			.Required(TEXT("pattern"), TEXT("string"), TEXT("Class-name pattern to search for"))
+			.Optional(TEXT("query"), TEXT("string"), TEXT("Alias for pattern"))
+			.Optional(TEXT("type_filter"), TEXT("string"), TEXT("Restrict results to a class type"))
+			.Optional(TEXT("module_filter"), TEXT("string"), TEXT("Restrict results to a module"))
 			.Optional(TEXT("limit"), TEXT("number"), TEXT("Maximum classes to return"))
 			.Optional(TEXT("include_engine"), TEXT("boolean"), TEXT("Include engine classes in search results")),
 		FCortexCommandInfo{ TEXT("get_dependencies"), TEXT("Get asset dependencies from Asset Registry") }
@@ -171,11 +172,12 @@ TArray<FCortexCommandInfo> ReflectCommandInfos()
 			.Optional(TEXT("similarity"), TEXT("number"), TEXT("Jaccard threshold for similar groups, greater than 0 and at most 1 (default 0.9)"))
 			.Optional(TEXT("out_path"), TEXT("string"), TEXT("Write the full result to this file (under Project Saved, Content or Config) and return only a compact summary; use it when the inline result would be too large"))
 			.StrictParams(),
-		FCortexCommandInfo{ TEXT("find_interface_implementers"), TEXT("List the Blueprints that implement an interface (a Blueprint Interface asset, a /Script/ class path, or a U/I class name). Implementers come from the Asset Registry ImplementedInterfaces tag, so only candidates are loaded; a Blueprint that inherits the interface from a parent Blueprint is listed with direct=false and via naming the declaring ancestor. Per interface function the implementation is function_graph (a graph of the interface description: graph_name, graph_guid, entry_node_guid, node_count), event (an event node: graph_guid, entry_node_guid, has_body) or none. With include_callers (default true) it also lists the call sites: callers are matched by the resolved owner of the member, never by name: UK2Node_Message (kind message), a UK2Node_CallFunction whose member parent is the interface (typed_call) and a UK2Node_DynamicCast to the interface (interface_cast); each site carries asset_path, graph_name, graph_guid, subgraph_path (dot-separated composite subgraphs), node_guid, node_class and function. Sites whose owner cannot be resolved but whose member name is an interface function are listed under unresolved_callers. A content interface narrows callers to the hard referencers of its package; a native interface has no content package, so every Blueprint under path_prefixes is loaded") }
+		FCortexCommandInfo{ TEXT("find_interface_implementers"), TEXT("List the Blueprints that implement an interface (a Blueprint Interface asset, a /Script/ class path, or a U/I class name). Implementers come from the Asset Registry ImplementedInterfaces tag, so only candidates are loaded; a Blueprint that inherits the interface from a parent Blueprint is listed with direct=false and via naming the declaring ancestor. Per interface function the implementation is function_graph (a graph of the interface description: graph_name, graph_guid, entry_node_guid, node_count), event (an event node: graph_guid, entry_node_guid, has_body) or none. With include_callers (default true) it also lists the call sites: callers are matched by the resolved owner of the member, never by name: UK2Node_Message (kind message), a UK2Node_CallFunction whose member parent is the interface (typed_call) and a UK2Node_DynamicCast to the interface (interface_cast); each site carries asset_path, graph_name, graph_guid, subgraph_path (dot-separated composite subgraphs), node_guid, node_class and function. Sites whose owner cannot be resolved but whose member name is an interface function are listed under unresolved_callers. A content interface narrows callers to the hard referencers of its package; a native interface has no content package, so every Blueprint under path_prefixes is loaded. With include_callers it also returns referencers {implements, calls_or_messages, other}: the hard Asset Registry referencers of a content interface's package under path_prefixes, each as an asset path. An asset is in implements when it declares the interface (direct implementer), in calls_or_messages when it holds a resolved call, message or cast site, and in other otherwise (for example a variable typed by the interface); an asset that both implements and calls is in both; when one package holds several assets, each asset with evidence is classified on its own and the package's primary asset goes to other only when no asset of the package has evidence. The split ignores the function filter. A native interface has no content package, so other is always empty and the buckets list only the implementers and the assets with caller sites. With out_path the file holds the full referencers buckets and the inline summary carries only referencers {implements_count, calls_or_messages_count, other_count}. The optional implementer (Blueprint asset object path under path_prefixes) narrows implementers to that asset and adds implementer_handles to each interface function in functions: true when the implementer executes an implementation of it, false when none. For an inherited implementer this is resolved child first and then up the parent chain to the declaring ancestor (via): any level with a function graph or an event node for the function counts; it is omitted when the declaring ancestor cannot be resolved or when the asset does not implement the interface (which narrows to an empty list). callers, unresolved_callers and referencers stay global because interface dispatch targets are runtime values: a call site cannot be tied statically to one implementer") }
 			.Required(TEXT("interface"), TEXT("string"), TEXT("Blueprint Interface asset path, /Script/Module.Name, or interface class name (URipX or RipX; the C++ spelling IRipX is accepted)"))
 			.Required(TEXT("path_prefixes"), TEXT("array"), TEXT("Mounted content folders whose Blueprints are searched (e.g. /Game/MyFeature)"))
-			.Optional(TEXT("include_callers"), TEXT("boolean"), TEXT("Also list the call and cast sites of the interface (default true)"))
-			.Optional(TEXT("function"), TEXT("string"), TEXT("Restrict the reported functions, and the message and typed-call sites, to one interface function (cast sites are not function-specific and stay)"))
+			.Optional(TEXT("include_callers"), TEXT("boolean"), TEXT("Also list the call and cast sites of the interface and the referencers split (default true; false omits callers and referencers)"))
+			.Optional(TEXT("function"), TEXT("string"), TEXT("Restrict the reported functions, and the message and typed-call sites, to one interface function (cast sites are not function-specific and stay); the referencers split still classifies by every call site"))
+			.Optional(TEXT("implementer"), TEXT("string"), TEXT("Blueprint asset object path: narrow implementers to this asset and report per interface function whether it handles it (implementer_handles); callers and referencers stay global because interface dispatch targets are runtime values"))
 			.Optional(TEXT("out_path"), TEXT("string"), TEXT("Write the full result to this file (under Project Saved, Content or Config) and return only a compact summary; use it when the inline result would be too large"))
 			.StrictParams(),
 		FCortexCommandInfo{ TEXT("find_type_usages"), TEXT("Inventory where a user-defined struct (UDS) or enum (UDE) is used, classified, for a replacement by a native type; run against the native type afterwards it proves no residual use. The hard referencers of the type's package under path_prefixes are loaded (Blueprints, user-defined structs) or classified from the Asset Registry. Each usage has a category: variable (Blueprint member variable incl. array/set/map, with role type/map_key/map_value), local_variable and function_parameter (function entry/result and custom event user pins), pin (any other node pin of the type, incl. enum equality, for-each-enum and enumerator-name nodes; node_class, graph_guid, node_guid, pin), make_struct, break_struct, set_fields, struct_member (UK2Node_MakeStruct, BreakStruct, SetFieldsInStruct, StructMemberGet/Set), switch_enum, enum_literal, datatable_row_struct (from the RowStructure registry tag, the table is not loaded), data_asset (a UDataAsset instance that hard-references the type, or an instance of a Blueprint DataAsset class whose variables use it, with via_class), save_game (a Blueprint deriving from USaveGame that declares the type; .sav slot files are not scanned) and nested_struct (another user-defined struct with a member of the type). Assets that cannot be loaded are listed under load_failures and assets beyond the node budget under skipped_assets, never counted as free of the type; referencing assets of other classes are listed under other_referencers") }

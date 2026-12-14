@@ -51,12 +51,30 @@ public:
 		UBlueprint* Blueprint,
 		const TSharedPtr<FJsonObject>& NodeParams,
 		FCortexCommandResult& OutError);
+	/**
+	 * Node class that actually gets constructed for a resolved family class and construction params:
+	 * a `CallFunction` with `call_kind: interface_message` is built as `UK2Node_Message`, every other
+	 * request keeps the family class.
+	 */
+	static UClass* ResolveConstructionClass(
+		UClass* FamilyClass,
+		const TSharedPtr<FJsonObject>& NodeParams);
 	static bool ApplyNodeConstructionParams(
 		UEdGraph* Graph,
 		UEdGraphNode* NewNode,
 		UBlueprint* Blueprint,
 		const TSharedPtr<FJsonObject>& NodeParams,
 		FString& OutError);
+	/**
+	 * Refuses a second component-bound event for the same component property and delegate, the
+	 * engine's own duplicate rule (`FindBoundEventForComponent`, used by the UMG details route and
+	 * `UK2Node_ComponentBoundEvent::CanPasteHere`). Requests without both names are left to
+	 * `Validate`; this helper never mutates.
+	 */
+	static bool RejectDuplicateComponentBoundEvent(
+		UBlueprint* Blueprint,
+		const TSharedPtr<FJsonObject>& NodeParams,
+		FCortexCommandResult& OutError);
 	static UEdGraph* ResolveMacroGraph(
 		UBlueprint* Blueprint,
 		const FString& MacroPath);

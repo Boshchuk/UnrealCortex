@@ -45,6 +45,18 @@ public:
 	/** Function collision target. */
 	UFUNCTION(BlueprintCallable)
 	void NativeCall() {}
+
+	/** Unique BlueprintImplementableEvent for override-removal tests. */
+	UFUNCTION(BlueprintImplementableEvent)
+	void CortexIssue339Event();
+
+	/** Class-typed default target for adopt_native_member readback tests. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	TSubclassOf<AActor> SpawnClass;
+
+	/** Object-typed default target for adopt_native_member readback tests. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	TObjectPtr<UObject> ObjectRef;
 };
 
 /** Second Actor-family parent without members. */
@@ -52,6 +64,25 @@ UCLASS(Blueprintable)
 class ACortexBPAdoptOtherActorParent : public AActor
 {
 	GENERATED_BODY()
+};
+
+/** Native parent whose Transient object property replaces a same-named (unexposed) Blueprint variable. */
+UCLASS(Blueprintable)
+class ACortexBPTransientParent : public AActor
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(Transient, BlueprintReadWrite)
+	TObjectPtr<UObject> RuntimeRef;
+
+	/** Same, for a Blueprint variable that was exposed to the editor and the snapshot. */
+	UPROPERTY(Transient, BlueprintReadWrite)
+	TObjectPtr<UObject> ExposedRuntimeRef;
+
+	/** Non-transient target: a Blueprint variable marked Transient must still move its persisted CDO default here. */
+	UPROPERTY(BlueprintReadWrite)
+	TObjectPtr<UObject> PersistentRuntimeRef;
 };
 
 /** Non-actor parent: placed-instance tests without a world. */

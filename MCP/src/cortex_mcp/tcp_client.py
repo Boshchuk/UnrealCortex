@@ -7,6 +7,7 @@ import functools
 import os
 import pathlib
 import platform
+import select
 import socket
 import json
 import logging
@@ -25,6 +26,38 @@ logger = logging.getLogger(__name__)
 _CONNECT_TIMEOUT = 5.0
 _RECV_TIMEOUT = 60.0
 _RECONNECT_DELAY = 0.5
+_DROP_WATCH_INTERVAL = 0.25
+# Capture the OS socket class at import time so wrappers/mocks lacking fileno/MSG_PEEK are skipped.
+_REAL_SOCKET_TYPE = socket.socket
+
+# Reads whose responses the router caches for minutes. Invalidation is owned here rather than by
+# each caller so composite tools and batch steps, which dispatch outside the router, cannot leave
+# a stale entry behind.
+CACHED_READ_COMMANDS = frozenset({
+    ("blueprint", "list_scs_components"),
+    ("blueprint", "list_inherited_properties"),
+    ("blueprint", "list_settable_defaults"),
+    ("graph", "list_event_handlers"),
+    ("level", "list_actor_classes"),
+    ("core", "get_operation_schema"),
+})
+
+# Read detection for write-triggered invalidation. Unknown commands count as writes: a read
+# misclassified as a write costs one extra fetch, while the reverse serves stale data.
+# batch_query is a write because its steps may mutate; class_hierarchy and blueprint_catalog are
+# reads whose verbs do not follow the prefix convention.
+_READ_COMMAND_PREFIXES = ("list_", "get_", "find_", "search_", "describe_", "query_", "trace_")
+_READ_COMMAND_NAMES = frozenset({"schema_status", "ping", "class_hierarchy", "blueprint_catalog"})
+_INVALIDATE_ON_WRITE_PREFIXES = tuple(
+    f"{domain}.{command}:" for domain, command in sorted(CACHED_READ_COMMANDS)
+) + ("data.get_data_catalog:",)
+
+
+def _is_read_command(command: str) -> bool:
+    """Return whether a qualified command leaves editor state unchanged."""
+    bare = command.rsplit(".", 1)[-1]
+    return bare in _READ_COMMAND_NAMES or bare.startswith(_READ_COMMAND_PREFIXES)
+
 
 # Invocation-local command attribution. The public output adapter opens one scope per public
 # invocation; `record_tool_invocation` records the qualified command routed inside that scope.
@@ -34,6 +67,18 @@ _RECONNECT_DELAY = 0.5
 INVOCATION_COMMAND: contextvars.ContextVar[str] = contextvars.ContextVar(
     "cortex_invocation_command", default=""
 )
+
+# Invocation-local receive window chosen by the caller (a router's `timeout_s`). When set, it
+# replaces the per-command window for every editor round trip routed inside that invocation;
+# connection handshakes keep their own window.
+CALL_TIMEOUT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "cortex_call_timeout", default=None
+)
+
+
+def _effective_timeout(timeout: float | None) -> float | None:
+    override = CALL_TIMEOUT.get()
+    return override if override is not None else timeout
 
 
 class UECommandError(RuntimeError):
@@ -51,6 +96,26 @@ class UECommandNotDispatchedError(ConnectionError):
     """Connection failure before a one-shot command was sent."""
 
 
+class UECommandTimeoutError(ConnectionError):
+    """No response arrived in time for a command that was already sent.
+
+    The editor may still execute the command once its game thread unblocks,
+    so the command must not be replayed automatically.
+    """
+
+
+class UECommandDesyncError(UECommandTimeoutError):
+    """The response stream stayed out of step with a command that was already sent.
+
+    The command's own reply never arrived in order, so its outcome is unknown and it must not
+    be replayed, exactly as after a timeout.
+    """
+
+
+class _ProjectMismatchError(ConnectionError):
+    """The connected editor serves a different project than the one this server targets."""
+
+
 @dataclasses.dataclass(frozen=True)
 class EditorConnection:
     """Metadata for a discovered Unreal Editor instance."""
@@ -60,6 +125,7 @@ class EditorConnection:
     started_at: str
     port_file: pathlib.Path
     project: str = ""
+    project_path: str = ""
 
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -134,6 +200,7 @@ def _parse_port_file(
                 started_at=started_at,
                 port_file=port_file,
                 project=data.get("project", ""),
+                project_path=data.get("project_path", ""),
             )
 
         # Legacy plain integer format
@@ -171,6 +238,39 @@ def _get_expected_project() -> str:
     return ""
 
 
+def _get_expected_project_path() -> str:
+    """Full path of the .uproject this server is configured for ("" if unknown)."""
+    root = resolve_project_dir()
+    if root is None:
+        return ""
+    uprojects = list(root.glob("*.uproject"))
+    return str(uprojects[0]) if uprojects else ""
+
+
+def _same_path(a: str, b: str) -> bool:
+    """True when both strings name the same file, tolerating slash/case spelling, junctions and 8.3 names."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+# Environment variables that identify the AI harness that launched this server.
+_HARNESS_ENV = (("CLAUDECODE", "Claude Code"), ("OPENCODE", "OpenCode"))
+
+
+def _client_hello_params() -> dict:
+    """Identity sent to the editor on connect, shown in the editor's Cortex status widget."""
+    # The editor compares paths by spelling only, so send the resolved path (junctions, subst drives).
+    project_path = _get_expected_project_path()
+    return {
+        "client": "cortex_mcp",
+        "harness": next((name for var, name in _HARNESS_ENV if os.environ.get(var)), ""),
+        "project_path": os.path.realpath(project_path) if project_path else "",
+        "pid": os.getpid(),
+    }
+
+
 def _find_saved_dir() -> pathlib.Path | None:
     """Find the Saved/ directory for the current project.
 
@@ -178,6 +278,26 @@ def _find_saved_dir() -> pathlib.Path | None:
     CORTEX_PROJECT_DIR, CLAUDE_PROJECT_DIR fallback, and .uproject walk-up.
     """
     return resolve_saved_dir()
+
+
+def _no_editor_error() -> ConnectionError:
+    """The one error for "no live Cortex editor of this project", naming what was searched."""
+    saved_dir = _find_saved_dir()
+    project_dir_env = os.environ.get("CORTEX_PROJECT_DIR", "(not set)")
+    lines = [
+        "No running Unreal Editor found.",
+        f"  CORTEX_PROJECT_DIR: {project_dir_env}",
+        f"  Searched for port files in: {saved_dir or '(directory not found)'}",
+        "  Is the editor running with UnrealCortex plugin enabled?",
+    ]
+    pinned_pid = os.environ.get("CORTEX_EDITOR_PID")
+    if pinned_pid:
+        lines.append(f"  CORTEX_EDITOR_PID is set to {pinned_pid}; discovery only accepts that process.")
+    lines.append(
+        "  If the editor was just relaunched it may still be starting: its "
+        "Saved/CortexPort-<pid>.txt appears once the Cortex TCP server binds."
+    )
+    return ConnectionError("\n".join(lines))
 
 
 def _discover_all_editors() -> list[EditorConnection]:
@@ -193,10 +313,17 @@ def _discover_all_editors() -> list[EditorConnection]:
     if not port_files:
         return []
 
+    expected_path = _get_expected_project_path()
     editors = []
     for pf in port_files:
         conn = _parse_port_file(pf)
         if conn is None:
+            continue
+        if expected_path and conn.project_path and not _same_path(conn.project_path, expected_path):
+            # A port file copied or shared from another workspace instance must never win discovery.
+            logger.warning(
+                "Ignoring %s: it belongs to '%s', not '%s'", pf.name, conn.project_path, expected_path
+            )
             continue
         if conn.pid and not _is_editor_alive(conn.pid):
             logger.debug("Skipping stale port file %s (PID %d dead)", pf.name, conn.pid)
@@ -210,6 +337,23 @@ def _discover_all_editors() -> list[EditorConnection]:
         )
 
     return editors
+
+
+def connected_editor_info(
+    editors: list[EditorConnection], port: int, fallback_pid: int | None
+) -> dict:
+    """Describe the editor a connection targets for get_status.
+
+    ``project_path`` is included when the port file recorded it, so agents can
+    tell apart editors of different workspace instances that share a project name.
+    """
+    connected = next((editor for editor in editors if editor.port == port), None)
+    if connected is None:
+        return {"pid": fallback_pid, "port": port}
+    info: dict = {"pid": connected.pid, "port": connected.port}
+    if connected.project_path:
+        info["project_path"] = connected.project_path
+    return info
 
 
 def _read_project_path(editor: EditorConnection) -> str | None:
@@ -260,6 +404,28 @@ def _discover_port() -> tuple[int, int | None, str | None, str] | None:
     return selected.port, selected.pid, _read_project_path(selected), selected.project
 
 
+def _is_socket_closed(sock: object) -> bool:
+    """Return True when a real idle socket has received peer EOF (CLOSE_WAIT) or errored."""
+    if not isinstance(sock, _REAL_SOCKET_TYPE):
+        return False
+    try:
+        if sock.fileno() < 0:
+            return True
+        readable, _, exceptional = select.select([sock], [], [sock], 0)
+    except (OSError, ValueError):
+        return True
+    if sock in exceptional:
+        return True
+    if sock in readable:
+        try:
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+    return False
+
+
 class UEConnection:
     """Manages TCP connection to the UnrealCortex plugin."""
 
@@ -268,12 +434,16 @@ class UEConnection:
         self._pid: int | None = None
         self._project_path: str | None = None
         self._expected_project: str = ""
+        self._expected_project_path: str = ""
+        # An explicit port pins the connection; reconnects must not rediscover.
+        self._explicit_port = port is not None
         if port is not None:
             # Explicit port — caller knows what they're connecting to
             self.port = port
         else:
             # Auto-discovery — validate project to prevent cross-project connections
             self._expected_project = _get_expected_project()
+            self._expected_project_path = _get_expected_project_path()
             discovered = _discover_port()
             if discovered is not None:
                 self.port, self._pid, self._project_path, discovered_project = discovered
@@ -285,6 +455,10 @@ class UEConnection:
         self._cache = ResponseCache()
         self._recv_buffer = b""
         self._socket_lock = threading.Lock()
+        self._watcher_stop: threading.Event | None = None
+        self._needs_rediscovery = port is None and self.port == 0
+        # Bumped by every deliberate retarget; a retry never crosses it.
+        self._target_generation = 0
         self._loaded_file_cache = False
         self._telemetry = {
             "logical_tool_calls": 0,
@@ -307,20 +481,84 @@ class UEConnection:
     def connected(self) -> bool:
         return self._socket is not None
 
+    def refresh_target(self) -> bool:
+        """Update port/pid/project from port-file discovery when not explicitly pinned.
+
+        Returns True when discovery produced a live target; leaves the current target
+        unchanged when discovery returns None (e.g. stale CORTEX_EDITOR_PID).
+        """
+        if self._explicit_port:
+            return False
+        result = _discover_port()
+        if result is None:
+            return False
+        new_port, new_pid, new_project_path, new_project = result
+        if new_port != self.port:
+            logger.info("Port changed %d → %d, updating", self.port, new_port)
+            self.port = new_port
+        self._pid = new_pid
+        self._project_path = new_project_path
+        if new_project:
+            self._expected_project = new_project
+        return True
+
+    def _start_drop_watcher(self) -> None:
+        """Monitor a real idle socket so peer EOF closes it promptly instead of lingering in CLOSE_WAIT."""
+        sock = self._socket
+        if not isinstance(sock, _REAL_SOCKET_TYPE):
+            return
+        if self._watcher_stop is not None:
+            self._watcher_stop.set()
+        stop_event = threading.Event()
+        self._watcher_stop = stop_event
+        thread = threading.Thread(
+            target=self._watch_idle_socket,
+            args=(stop_event, sock),
+            name="cortex-tcp-drop-watcher",
+            daemon=True,
+        )
+        thread.start()
+
+    def _watch_idle_socket(self, stop_event: threading.Event, watched_sock: socket.socket) -> None:
+        while not stop_event.wait(_DROP_WATCH_INTERVAL):
+            if not self._socket_lock.acquire(blocking=False):
+                continue
+            try:
+                if self._socket is not watched_sock:
+                    return
+                if _is_socket_closed(watched_sock):
+                    logger.info(
+                        "Unreal Editor closed connection on %s:%d; closing idle socket",
+                        self.host,
+                        self.port,
+                    )
+                    self._needs_rediscovery = True
+                    self.disconnect()
+                    self._cache.invalidate(None)
+                    return
+            finally:
+                self._socket_lock.release()
+
     def connect(self) -> None:
         """Connect to the UE plugin TCP server. Raises ConnectionError if unavailable."""
         if self._socket is not None:
-            return
+            if _is_socket_closed(self._socket):
+                logger.info("Closing dropped socket to %s:%d before connecting", self.host, self.port)
+                self._needs_rediscovery = True
+                self.disconnect()
+                self._cache.invalidate(None)
+            else:
+                return
+
+        if not self._explicit_port and (self.port == 0 or self._needs_rediscovery):
+            self._needs_rediscovery = not self.refresh_target()
+            if self._needs_rediscovery:
+                # The recorded target is gone and no live port file of this project replaced it. Dialing
+                # the old port could attach to whatever editor holds it now (another workspace instance).
+                raise _no_editor_error()
 
         if self.port == 0:
-            saved_dir = _find_saved_dir()
-            project_dir_env = os.environ.get("CORTEX_PROJECT_DIR", "(not set)")
-            raise ConnectionError(
-                f"No running Unreal Editor found.\n"
-                f"  CORTEX_PROJECT_DIR: {project_dir_env}\n"
-                f"  Searched for port files in: {saved_dir or '(directory not found)'}\n"
-                f"  Is the editor running with UnrealCortex plugin enabled?"
-            )
+            raise _no_editor_error()
 
         logger.debug("Connecting to Unreal Editor at %s:%d", self.host, self.port)
         try:
@@ -329,12 +567,20 @@ class UEConnection:
             sock.connect((self.host, self.port))
             sock.settimeout(_RECV_TIMEOUT)
             self._socket = sock
-            self._validate_project()
             try:
-                self._send_and_receive("get_capabilities", {})
+                self._validate_project()
+                # Liveness handshake that also tells the editor who is connected (its status widget
+                # lists it). Editors without client_hello answer with an error, which still proves
+                # liveness. _validate_project already exchanged get_status, so a full capabilities
+                # payload here is a wasted round trip (issue #224 item 12).
+                self._send_and_receive("client_hello", _client_hello_params())
+            except _ProjectMismatchError:
+                raise
             except ConnectionError as e:
                 # Socket connected but no response — game thread is likely stalled
                 # (e.g., modal dialog, shader compilation). Distinguish from hard fail.
+                # Plain ConnectionError on purpose: no user command was sent yet, so the
+                # caller may retry (a UECommandTimeoutError would forbid that).
                 raise ConnectionError(
                     f"Connected to Unreal Editor at {self.host}:{self.port} but it is not "
                     f"responding (game thread may be stalled by a modal dialog or heavy "
@@ -342,10 +588,11 @@ class UEConnection:
                     f"Dismiss any dialogs and retry."
                 ) from e
             except Exception as e:
-                logger.warning("Failed to fetch capabilities during handshake: %s", e)
+                logger.warning("Handshake request failed: %s", e)
             if not self._loaded_file_cache:
                 self.load_file_caches()
                 self._loaded_file_cache = True
+            self._start_drop_watcher()
             logger.info("Connected to Unreal Editor at %s:%d", self.host, self.port)
         except ConnectionRefusedError as e:
             self._socket = None
@@ -370,6 +617,9 @@ class UEConnection:
 
     def disconnect(self) -> None:
         """Close the TCP connection."""
+        if self._watcher_stop is not None:
+            self._watcher_stop.set()
+            self._watcher_stop = None
         if self._socket:
             try:
                 self._socket.close()
@@ -377,6 +627,53 @@ class UEConnection:
                 pass
             self._socket = None
         self._recv_buffer = b""
+
+    def retarget(self, port: int, pid: int, project: str, *, pin: bool = True) -> None:
+        """Pin or retarget the connection to another editor once any round trip in flight has finished.
+
+        Closing the socket under a request that is still being read would make it retry, and
+        the retry would run the command again on the new editor.
+        """
+        with self._socket_lock:
+            self.disconnect()
+            self.port = port
+            self._pid = pid
+            self._project_path = None
+            # Adopt the chosen target's project so validation checks it, not the previous editor.
+            # A legacy port file without a project keeps the existing key instead of disabling
+            # the guard.
+            if project:
+                self._expected_project = project
+            # A deliberate switch_editor pins the target; editor_restart keeps existing discovery mode.
+            if pin:
+                self._explicit_port = True
+            self._needs_rediscovery = False
+            self._target_generation += 1
+
+    def drop_target(self) -> None:
+        """Forget the editor this connection points at so the next command re-resolves one.
+
+        Used when the editor behind the target was shut down: its port is free and may already belong
+        to another editor (a different workspace instance, say), so the address must not be reused.
+        The explicit port or ``switch_editor`` pin dies with the editor it named. The expected project
+        stays enforced for whatever editor discovery finds next.
+        """
+        with self._socket_lock:
+            self.disconnect()
+            self._pid = None
+            self._project_path = None
+            self._explicit_port = False
+            self._needs_rediscovery = True
+            self._target_generation += 1
+            if not self._expected_project:
+                self._expected_project = _get_expected_project()
+            if not self._expected_project_path:
+                self._expected_project_path = _get_expected_project_path()
+
+    def _invalidate_cached_reads(self) -> None:
+        """Drop cached reads that a write may have made stale."""
+        for prefix in _INVALIDATE_ON_WRITE_PREFIXES:
+            self._cache.invalidate(prefix)
 
     def send_command(
         self,
@@ -387,8 +684,11 @@ class UEConnection:
         """Send a command to the UE plugin and return the response.
 
         On connection failure, automatically retries once after a brief delay.
+        A response timeout is not retried: the request is already queued in the
+        editor and replaying it would run the command twice.
         Timeout applies to the total operation (including deferred ack + final).
         Raises ConnectionError if not connected after retry.
+        Raises UECommandTimeoutError if a sent command got no response in time.
         Raises RuntimeError if the command fails.
 
         Args:
@@ -397,44 +697,58 @@ class UEConnection:
             timeout: Optional timeout in seconds for this command (overrides default)
         """
         last_error: Exception | None = None
+        timeout = _effective_timeout(timeout)
+        target_generation: int | None = None
 
-        for attempt in range(2):
-            try:
+        try:
+            for attempt in range(2):
+                # Every socket mutation, including the cleanup after a failure, happens under the
+                # lock: closing "the" socket after releasing it would close a request another
+                # thread has since sent on a fresh connection.
                 with self._socket_lock:
-                    self.connect()
-                    self._telemetry["tcp_calls"] += 1
-                    self._record_metric("tcp_call", {"command": command, "attempt": attempt + 1})
-                    return self._send_and_receive(command, params, timeout=timeout)
-            except ConnectionError as e:
-                last_error = e
-                self.disconnect()
-                if attempt == 0:
-                    logger.debug(
-                        "Connection lost during '%s', reconnecting in %.1fs",
-                        command,
-                        _RECONNECT_DELAY,
-                    )
-                    # Connection dropped - clear all caches (editor may have restarted)
-                    cleared = self._cache.invalidate(None)
-                    if cleared > 0:
-                        logger.info(
-                            "Cleared %d cache entries on reconnect", cleared
+                    if target_generation is None:
+                        target_generation = self._target_generation
+                    elif target_generation != self._target_generation:
+                        # A deliberate switch happened during the reconnect delay: the retry
+                        # would run this command on another editor.
+                        break
+                    try:
+                        self.connect()
+                        self._telemetry["tcp_calls"] += 1
+                        self._record_metric("tcp_call", {"command": command, "attempt": attempt + 1})
+                        return self._send_and_receive(command, params, timeout=timeout)
+                    except UECommandTimeoutError:
+                        # The request reached the editor and may still run when the game
+                        # thread unblocks. Replaying it would execute the command twice.
+                        self.disconnect()
+                        raise
+                    except ConnectionError as e:
+                        last_error = e
+                        self.disconnect()
+                        if attempt == 1:
+                            break
+                        logger.debug(
+                            "Connection lost during '%s', reconnecting in %.1fs",
+                            command,
+                            _RECONNECT_DELAY,
                         )
-                    # Re-discover port in case editor restarted on a different port
-                    result = _discover_port()
-                    if result is not None:
-                        new_port, new_pid, new_project_path, new_project = result
-                        if new_port != self.port:
+                        # Connection dropped - clear all caches (editor may have restarted)
+                        cleared = self._cache.invalidate(None)
+                        if cleared > 0:
                             logger.info(
-                                "Port changed %d → %d, updating", self.port, new_port
+                                "Cleared %d cache entries on reconnect", cleared
                             )
-                            self.port = new_port
-                        self._pid = new_pid
-                        self._project_path = new_project_path
-                        self._expected_project = new_project
-                    time.sleep(_RECONNECT_DELAY)
+                        # Re-discover port in case editor restarted on a different port.
+                        # An explicit port (CORTEX_PORT or switch_editor) skips rediscovery.
+                        self._needs_rediscovery = not self.refresh_target()
+                time.sleep(_RECONNECT_DELAY)
 
-        raise last_error
+            raise last_error
+        finally:
+            # A write may still have applied in part even when it raised, so invalidate on every
+            # outcome. Composite tools and batch steps dispatch here too, not only through routers.
+            if not _is_read_command(command):
+                self._invalidate_cached_reads()
 
     def send_command_once(
         self,
@@ -451,10 +765,15 @@ class UEConnection:
                     raise UECommandNotDispatchedError(str(exc)) from exc
                 self._telemetry["tcp_calls"] += 1
                 self._record_metric("tcp_call", {"command": command, "attempt": 1})
-                return self._send_and_receive(command, params, timeout=timeout)
-        except ConnectionError:
-            self.disconnect()
-            raise
+                try:
+                    return self._send_and_receive(command, params, timeout=_effective_timeout(timeout))
+                except ConnectionError:
+                    self._needs_rediscovery = True
+                    self.disconnect()
+                    raise
+        finally:
+            if not _is_read_command(command):
+                self._invalidate_cached_reads()
 
     def send_command_cached(
         self,
@@ -480,8 +799,9 @@ class UEConnection:
             self._record_metric("cache_hit", {"command": command, "layer": "python"})
             return cached
 
+        generation = self._cache.generation
         response = self.send_command(command, params, timeout=timeout)
-        self._cache.set(key, response, ttl)
+        self._cache.set(key, response, ttl, expected_generation=generation)
         return response
 
     def invalidate_cache(self, pattern: str | None) -> int:
@@ -678,7 +998,7 @@ class UEConnection:
         while b"\n" not in self._recv_buffer:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ConnectionError("Timed out waiting for Unreal Editor response")
+                raise UECommandTimeoutError("Timed out waiting for Unreal Editor response")
 
             self._socket.settimeout(remaining)
             chunk = self._socket.recv(65536)
@@ -715,7 +1035,8 @@ class UEConnection:
             response = json.loads(self._read_response_line(deadline))
 
             # Validate response ID for non-deferred responses to catch TCP stream desyncs.
-            # If the IDs don't match, the stream is one response ahead — read one more line.
+            # If the IDs don't match, read one more line; a stream still out of step after that
+            # is more than one response behind and must not answer with another command's reply.
             if response.get("status") != "deferred":
                 resp_id = response.get("id")
                 if resp_id and resp_id != request_id:
@@ -725,6 +1046,12 @@ class UEConnection:
                         command, request_id, resp_id,
                     )
                     response = json.loads(self._read_response_line(deadline))
+                    recovered_id = response.get("id")
+                    if recovered_id and recovered_id != request_id:
+                        raise UECommandDesyncError(
+                            f"TCP stream desync: '{command}' (id={request_id}) received responses "
+                            f"for ids {resp_id} and {recovered_id}; its own result is unknown."
+                        )
 
             # Deferred protocol: first line is ack; final line contains command result.
             if response.get("status") == "deferred":
@@ -754,6 +1081,15 @@ class UEConnection:
 
             return response
 
+        except UECommandTimeoutError:
+            self.disconnect()
+            raise
+        except TimeoutError as e:
+            # socket.timeout is TimeoutError; keep it distinct from a dropped connection.
+            self.disconnect()
+            raise UECommandTimeoutError(
+                f"Timed out waiting for Unreal Editor response to '{command}': {e}"
+            ) from e
         except (BrokenPipeError, ConnectionResetError, OSError, json.JSONDecodeError) as e:
             self.disconnect()
             raise ConnectionError(f"Lost connection to Unreal Editor: {e}") from e
@@ -761,46 +1097,33 @@ class UEConnection:
     def _validate_project(self) -> None:
         """Verify connected editor matches expected project.
 
-        Raises ConnectionError on project mismatch to prevent operating
-        on the wrong editor instance.
+        Uses the identified request path, so a reply that arrives late cannot be taken as the
+        answer to a later request, and a silent editor fails the connect instead of skipping
+        the check. Raises _ProjectMismatchError to prevent operating on the wrong editor.
         """
-        if self._socket is None or not self._expected_project:
+        if self._socket is None or not (self._expected_project or self._expected_project_path):
             return
 
-        mismatch_error: str | None = None
-        try:
-            request = json.dumps({"command": "get_status", "params": {}}) + "\n"
-            self._socket.sendall(request.encode("utf-8"))
-
-            self._socket.settimeout(5.0)
-            data = b""
-            while b"\n" not in data:
-                chunk = self._socket.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-
-            if data:
-                first_line, remainder = data.split(b"\n", 1)
-                if remainder:
-                    self._recv_buffer = remainder + self._recv_buffer
-                response = json.loads(first_line.decode("utf-8"))
-                actual_project = response.get("data", {}).get("project_name", "")
-                if actual_project and actual_project != self._expected_project:
-                    mismatch_error = (
-                        f"Connected to editor for '{actual_project}' but expected "
-                        f"'{self._expected_project}' on port {self.port}. "
-                        f"Wrong editor instance — check for stale port files in Saved/."
-                    )
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
-            logger.debug("Project validation skipped: %s", e)
-        finally:
-            try:
-                if self._socket:
-                    self._socket.settimeout(_RECV_TIMEOUT)
-            except OSError:
-                pass
-
-        if mismatch_error:
+        response = self._send_and_receive("get_status", {})
+        actual_project = response.get("data", {}).get("project_name", "")
+        actual_path = response.get("data", {}).get("project_path", "")
+        if (
+            actual_path
+            and self._expected_project_path
+            and not _same_path(actual_path, self._expected_project_path)
+        ):
             self.disconnect()
-            raise ConnectionError(mismatch_error)
+            raise _ProjectMismatchError(
+                f"Connected to the editor of '{actual_path}' but this server is configured for "
+                f"'{self._expected_project_path}' (port {self.port}). Another Unreal Editor instance "
+                f"(for example another workspace copy of the same project) is listening on this port; "
+                f"this MCP server only talks to its own project."
+            )
+        if actual_project and self._expected_project and actual_project != self._expected_project:
+            self.disconnect()
+            raise _ProjectMismatchError(
+                f"Connected to editor for '{actual_project}' but expected "
+                f"'{self._expected_project}' on port {self.port}. "
+                f"Another editor is listening on this port — check for a second editor instance "
+                f"or a stale port file in Saved/."
+            )

@@ -67,16 +67,24 @@ _COMPLETE_OR_REFUSE_POLICIES: dict[str, str] = {
     "material.get_material": _MATERIAL_INPUT_STATE_SELECTOR,
     "material.list_connections": _MATERIAL_CONNECTIONS_SELECTOR,
     "umg.get_tree": (
-        "Bound the traversal with 'depth' or 'max_nodes', use names_only=true for a lean "
-        "hierarchy, or inspect one widget with umg.get_widget."
+        "Pass 'out_path' to write the complete tree to a file and get a summary (out_path, "
+        "total_widgets, returned_widgets, tree_complete, bytes), bound the traversal with 'depth' or "
+        "'max_nodes', use names_only=true for a lean hierarchy, or inspect one widget with "
+        "umg.get_widget."
     ),
     "graph.get_subgraph": (
-        "Select fewer 'node_ids' (a smaller subgraph never pages the whole edge topology), or "
-        "pass include_edges=false to read the node identities alone."
+        "Pass 'out_path' to write the complete response to a file and get a summary (out_path, "
+        "node_count, edge_count with include_edges=true, bytes), pass detail='summary' to read node "
+        "identities and the edge list without pin arrays (add include_edges=false for identities "
+        "alone), or select fewer 'node_ids' (a smaller subgraph never pages the whole edge topology)."
     ),
     "blueprint.get_class_defaults": _PROPERTIES_DISCOVERY_SELECTOR,
     "blueprint.list_settable_defaults": _PROPERTIES_DISCOVERY_SELECTOR,
     "blueprint.list_inherited_properties": _PROPERTIES_DISCOVERY_SELECTOR,
+    "blueprint.export_migration_analysis": (
+        "Pass 'out_path' to write the JSONL export and its index to files and get a compact summary; "
+        "without it the inline assets and index are refused when they exceed the response budget."
+    ),
     "blueprint.analyze_for_migration": (
         "Request only the needed 'sections' (e.g. variables, functions, graphs, complexity_metrics) "
         "instead of the whole migration analysis."
@@ -86,7 +94,8 @@ _COMPLETE_OR_REFUSE_POLICIES: dict[str, str] = {
         "sections=['complexity_metrics'] for a bounded summary, or split the oversized Blueprint."
     ),
     "get_capabilities": (
-        "Request detail=names for the per-operation schema index, or inspect one operation schema."
+        "Request detail=names for command names only, narrow an unscoped read with domain=<name>, "
+        "or inspect one operation schema with get_operation_schema."
     ),
     "get_data_catalog": _CATALOG_SECTION_SELECTOR,
     "data.get_data_catalog": _CATALOG_SECTION_SELECTOR,
@@ -122,7 +131,52 @@ _COMPLETE_OR_REFUSE_POLICIES: dict[str, str] = {
         "and re-run, or use reflect.find_usages / reflect.get_referencers (include_config) on the "
         "specific assets in question."
     ),
+    "graph.trace_exec": (
+        "Re-run with a smaller 'max_depth', or start the trace closer to the nodes you need; "
+        "the traversal nodes/edges are never paged."
+    ),
+    "graph.trace_dataflow": (
+        "Re-run with a smaller 'max_depth', or start the trace closer to the nodes you need; "
+        "the traversal nodes/edges are never paged."
+    ),
+    # Routed form: `reflect_cmd` passes qualified_command="reflect.class_hierarchy".
+    "reflect.class_hierarchy": (
+        "Re-run with a smaller 'max_results' or a narrower 'root'; the hierarchy is never paged."
+    ),
+    "data.get_curve": (
+        "Pass 'curve' to read one channel and 'max_keys' to bound the keys per curve; "
+        "the full key data is never silently truncated."
+    ),
+    "blueprint.get_timeline": (
+        "Pass 'timeline_name' to read one timeline and 'max_keys' to bound the keys per curve; "
+        "the full key data is never silently truncated."
+    ),
+    # Counts, `truncated`, `summary` and `differences_truncated` describe the whole native result.
+    "umg.get_live_widgets": (
+        "Request fewer 'widgets', set include_properties=false, or lower 'max_instances'."
+    ),
+    "umg.diff_live_widgets": (
+        "Diff a snapshot taken with fewer 'widgets' or include_properties=false; the differences "
+        "are never paged."
+    ),
+    "umg.get_live_tree": (
+        "Pass 'out_path' to write the complete tree to a file and get a summary, or lower 'depth'/"
+        "'max_nodes', set include_hidden=false, or use umg.find_live with name/class/text filters."
+    ),
+    "umg.find_live": (
+        "Narrow with 'name'/'class'/'text', set visible_only=true, or lower 'limit'."
+    ),
 }
+
+
+# The generic truncator's suggestions. Only reads whose owner pages with `limit` may
+# advertise it; every other read must name narrowing, because the native declared-contract
+# validator refuses an undeclared `limit` and a wrong suggestion costs a repeat call.
+_TRUNCATION_HINT = "Pass 'limit' parameter to paginate through results."
+_NARROWING_HINT = (
+    "The response exceeds the size budget; narrow the request (filter, narrower scope, or "
+    "fewer requested items) and re-run."
+)
 
 
 def _find_largest_list(data: dict) -> str | None:
@@ -355,6 +409,7 @@ def _refuse_oversized_read(
     mistaken for a complete read, and the selector already exists to make the read affordable.
     """
     payload = {
+        "success": False,
         "_error": "RESPONSE_TOO_LARGE",
         "_message": (
             f"{label} response exceeds {MAX_RESPONSE_CHARS} characters; "
@@ -381,6 +436,7 @@ def format_native_page(data: dict, qualified_command: str, params: dict) -> str:
         return text
 
     payload = {
+        "success": False,
         "_error": "RESPONSE_TOO_LARGE",
         "_message": (
             f"{qualified_command} native page exceeds {MAX_RESPONSE_CHARS} characters; "
@@ -415,6 +471,7 @@ def _bounded_detail_oversize(data: dict) -> str:
             if key in data
         }
     payload = {
+        "success": False,
         "_error": "RESPONSE_TOO_LARGE",
         "_message": (
             "Detailed animation binding content exceeds the response limit. "
@@ -451,6 +508,7 @@ def format_response(
     detail: bool = False,
     qualified_command: str | None = None,
     request_params: dict | None = None,
+    pages: bool = False,
 ) -> str:
     """Serialize data to JSON, truncating array results if over size limit.
 
@@ -475,6 +533,9 @@ def format_response(
         qualified_command: The exact routed read command (e.g. ``data.get_data_asset``), used to
             resolve the complete-or-refuse selector policy.
         request_params: The caller's selector/window, kept as context for refusals and errors.
+        pages: True only when the caller's read pages with ``limit`` (cache-owned pagination
+            owners). The generic truncation/refusal hints name ``limit`` only then; otherwise
+            they name narrowing, because the native owner refuses an undeclared ``limit``.
 
     Returns:
         JSON string, guaranteed under MAX_RESPONSE_CHARS.
@@ -497,7 +558,8 @@ def format_response(
             if key in state
         }
         bounded_state["reader_complete"] = False
-        return compact_json({
+        refusal = {
+            "success": False,
             "_error": "RESPONSE_TOO_LARGE",
             "_message": (
                 "Serialized binding inspection exceeds the response limit. "
@@ -505,7 +567,12 @@ def format_response(
                 "oversized orphan records cannot be retrieved through widget-scoped inspection."
             ),
             "property_binding_state": bounded_state,
-        })
+        }
+        if qualified_command == "umg.get_tree":
+            refusal["_suggestion"] = (
+                "Pass 'out_path' to write the complete tree, including the binding inventory, to a file."
+            )
+        return compact_json(refusal)
 
     fingerprint = data.get("fingerprint")
     signature = fingerprint.get("domain_signature") if isinstance(fingerprint, dict) else None
@@ -707,9 +774,14 @@ def format_response(
             tool_name, len(compact_json(working_data)),
         )
         return compact_json({
+            "success": False,
             "_error": "RESPONSE_TOO_LARGE",
+            "_message": (
+                f"{tool_name} response exceeds {MAX_RESPONSE_CHARS} characters and has no "
+                "truncatable array; the complete result was refused."
+            ),
             "_size": len(compact_json(working_data)),
-            "_suggestion": "Pass 'limit' parameter to paginate through results.",
+            "_suggestion": _TRUNCATION_HINT if pages else _NARROWING_HINT,
         })
 
     target_list = working_data[array_key]
@@ -736,7 +808,7 @@ def format_response(
         trial["_truncated"] = {
             "original_count": original_count,
             "returned_count": mid,
-            "suggestion": "Pass 'limit' parameter to paginate through results.",
+            "suggestion": _TRUNCATION_HINT if pages else _NARROWING_HINT,
         }
         trial_text = compact_json(trial)
         if len(trial_text) <= MAX_RESPONSE_CHARS:
@@ -751,7 +823,12 @@ def format_response(
             tool_name, array_key, MAX_RESPONSE_CHARS,
         )
         return compact_json({
+            "success": False,
             "_error": "RESPONSE_TOO_LARGE",
+            "_message": (
+                f"{tool_name} response exceeds {MAX_RESPONSE_CHARS} characters and no entry of "
+                f"'{array_key}' fits; the complete result was refused."
+            ),
             "_size": len(compact_json(working_data)),
             "_suggestion": f"Individual entries in '{array_key}' exceed size limit. Reduce nested fields or query with smaller scope.",
         })
@@ -773,7 +850,7 @@ def format_response(
     truncated["_truncated"] = {
         "original_count": original_count,
         "returned_count": best,
-        "suggestion": "Pass 'limit' parameter to paginate through results.",
+        "suggestion": _TRUNCATION_HINT if pages else _NARROWING_HINT,
     }
 
     logger.info(

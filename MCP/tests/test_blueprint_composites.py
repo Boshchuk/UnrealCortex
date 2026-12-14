@@ -92,8 +92,8 @@ class TestValidation:
             _validate_spec("BP_Test", "/Game/", bp_type=t, nodes=[], connections=[])
 
     def test_widget_type_rejected_with_redirect(self):
-        """Widget type is rejected with a message pointing to create_widget_screen."""
-        with pytest.raises(ValueError, match="create_widget_screen"):
+        """Widget type is rejected with a message pointing to widget_compose."""
+        with pytest.raises(ValueError, match="widget_compose"):
             _validate_spec("BP_Test", "/Game/", bp_type="Widget", nodes=[], connections=[])
 
     def test_duplicate_node_names(self):
@@ -113,11 +113,14 @@ class TestValidation:
             _validate_spec("BP_Test", "/Game/", variables=variables, nodes=[], connections=[])
 
     def test_duplicate_function_names(self):
-        functions = [
-            {"name": "DoStuff", "is_pure": False},
-            {"name": "DoStuff", "is_pure": True},
-        ]
+        functions = [{"name": "DoStuff"}, {"name": "DoStuff"}]
         with pytest.raises(ValueError, match="Duplicate function names"):
+            _validate_spec("BP_Test", "/Game/", functions=functions, nodes=[], connections=[])
+
+    @pytest.mark.parametrize("field", ["is_pure", "access"])
+    def test_function_fields_the_command_does_not_read_are_refused(self, field):
+        functions = [{"name": "DoStuff", field: "Public"}]
+        with pytest.raises(ValueError, match=field):
             _validate_spec("BP_Test", "/Game/", functions=functions, nodes=[], connections=[])
 
     def test_node_missing_class(self):
@@ -361,6 +364,7 @@ class TestBatchCommandGeneration:
             "graph.add_node",
             "graph.set_pin_value",
             "graph.connect",
+            "graph.auto_layout",
         ]
 
     def test_empty_nodes_and_connections_vars_only(self):
@@ -590,7 +594,8 @@ class TestCompileFailureHandling:
         result = json.loads(tool(name="BP_Test", path="/Game/"))
 
         assert result["success"] is False
-        assert "compil" in result["error"].lower()
+        assert result["_error"]
+        assert "compil" in result["_message"].lower()
         assert "asset_path" in result
         assert "suggestion" in result
 
@@ -613,6 +618,31 @@ class TestCompileFailureHandling:
 
         assert result["success"] is True
 
+    def test_success_surfaces_native_step_warnings(self):
+        """A batch step's native warnings reach the composite result, keyed by step."""
+        mock_connection = MagicMock()
+        mock_connection.send_command.return_value = {
+            "success": True,
+            "data": {
+                "results": [
+                    {"index": 0, "success": True, "command": "blueprint.create",
+                     "data": {"asset_path": "/Game/BP_Test"},
+                     "warnings": ["Parent class default was adjusted"]},
+                ],
+                "total_timing_ms": 1,
+            },
+        }
+
+        tool = _extract_tool(mock_connection)
+        result = json.loads(tool(name="BP_Test", path="/Game/"))
+
+        assert result["success"] is True
+        assert {
+            "step": 0,
+            "command": "blueprint.create",
+            "warnings": ["Parent class default was adjusted"],
+        } in result["warnings"]
+
 
 class TestLegacyUpdateRouteRemoved:
     """The legacy batch update route is gone: update mode refuses with migration guidance."""
@@ -630,10 +660,11 @@ class TestLegacyUpdateRouteRemoved:
         )
 
         assert result["success"] is False
-        assert "mode='update'" in result["error"]
-        assert "graph.apply_patch" in result["error"]
-        assert "blueprint_compose(mode='update'" in result["error"]
-        assert "/Game/Blueprints/BP_Existing" in result["error"]
+        assert result["_error"]
+        assert "mode='update'" in result["_message"]
+        assert "graph.apply_patch" in result["_message"]
+        assert "blueprint_compose(mode='update'" in result["_message"]
+        assert "/Game/Blueprints/BP_Existing" in result["_message"]
         assert mock_connection.send_command.call_args_list == []
 
     def test_update_mode_never_builds_a_batch_or_a_fingerprint_preflight(self):
@@ -661,7 +692,7 @@ class TestLegacyUpdateRouteRemoved:
         result = json.loads(tool(mode="update", asset_path=""))
 
         assert result["success"] is False
-        assert "graph.apply_patch" in result["error"]
+        assert "graph.apply_patch" in result["_message"]
         assert mock_connection.send_command.call_args_list == []
 
     def test_unknown_mode_is_refused(self):
@@ -670,7 +701,7 @@ class TestLegacyUpdateRouteRemoved:
         result = json.loads(tool(mode="append", asset_path="/Game/Blueprints/BP_Existing"))
 
         assert result["success"] is False
-        assert "Unsupported mode 'append'" in result["error"]
+        assert "Unsupported mode 'append'" in result["_message"]
         assert mock_connection.send_command.call_args_list == []
 
     def test_create_mode_refuses_subgraph_path_and_points_at_the_patch_route(self):
@@ -681,8 +712,8 @@ class TestLegacyUpdateRouteRemoved:
         )
 
         assert result["success"] is False
-        assert "subgraph_path" in result["error"]
-        assert "graph.apply_patch" in result["error"]
+        assert "subgraph_path" in result["_message"]
+        assert "graph.apply_patch" in result["_message"]
         assert mock_connection.send_command.call_args_list == []
 
 

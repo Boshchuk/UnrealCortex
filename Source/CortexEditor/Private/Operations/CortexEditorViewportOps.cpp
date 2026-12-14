@@ -1,4 +1,10 @@
 #include "Operations/CortexEditorViewportOps.h"
+#include "Operations/CortexEditorCursorOps.h"
+#include "CortexEditorModule.h"
+#include "CortexEditorUtils.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "Misc/EngineVersionComparison.h"
 #include "CortexCommandRouter.h"
 #include "Framework/Application/SlateApplication.h"
@@ -22,6 +28,18 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "Framework/Docking/TabManager.h"
+#include "Layout/WidgetPath.h"
+#include "Misc/App.h"
+#include "Operations/CortexEditorTurnaroundOps.h"
+#include "Rendering/SlateRenderer.h"
+#include "GraphEditor.h"
+#include "Slate/SceneViewport.h"
+#include "SGraphPanel.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "Widgets/SViewport.h"
+#include "Widgets/SWindow.h"
 
 namespace
 {
@@ -40,11 +58,440 @@ TSharedPtr<IAssetViewport> GetActiveAssetViewport()
 
 	return LevelEditorModule->GetFirstActiveViewport();
 }
+
+bool IsDriveRelativeOutputPath(const FString& Path)
+{
+	return Path.Len() >= 2
+		&& FChar::IsAlpha(Path[0])
+		&& Path[1] == TEXT(':')
+		&& (Path.Len() == 2 || (Path[2] != TEXT('/') && Path[2] != TEXT('\\')));
 }
 
-FCortexCommandResult FCortexEditorViewportOps::GetViewportInfo()
+/** Windows "/x.png": rooted at the process's current drive, as ambiguous as "C:x.png". Expects a normalized path. */
+bool IsRootRelativeOutputPath(const FString& Path)
 {
+#if PLATFORM_WINDOWS
+	return Path.StartsWith(TEXT("/")) && !Path.StartsWith(TEXT("//"));
+#else
+	return false;
+#endif
+}
+
+/** Windows UNC path ("\\server\share\x.png", normalized to "//server/share/x.png"). Expects a normalized path. */
+bool IsUNCOutputPath(const FString& Path)
+{
+#if PLATFORM_WINDOWS
+	return Path.StartsWith(TEXT("//"));
+#else
+	return false;
+#endif
+}
+
+/**
+ * Resolves output_path when provided (relative paths against FPaths::ProjectDir(), arbitrary absolute paths allowed),
+ * otherwise produces a timestamped PNG under ProjectSavedDir()/CortexScreenshots.
+ */
+bool ResolveCaptureOutputPath(
+	const TSharedPtr<FJsonObject>& Params,
+	const TCHAR* DefaultPrefix,
+	FString& OutPath,
+	FCortexCommandResult& OutError)
+{
+	if (Params.IsValid() && Params->HasField(TEXT("output_path")))
+	{
+		const TSharedPtr<FJsonValue> OutputPathValue = Params->TryGetField(TEXT("output_path"));
+		if (!OutputPathValue.IsValid() || OutputPathValue->Type != EJson::String)
+		{
+			OutError = FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				TEXT("output_path must be a string"));
+			return false;
+		}
+
+		const FString RequestedPath = OutputPathValue->AsString();
+		if (!RequestedPath.IsEmpty())
+		{
+			FString Trimmed = RequestedPath;
+			Trimmed.TrimStartAndEndInline();
+			if (Trimmed.IsEmpty())
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					TEXT("output_path must not be whitespace-only"));
+				return false;
+			}
+			if (Trimmed.EndsWith(TEXT("/")) || Trimmed.EndsWith(TEXT("\\")))
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("output_path must include a file name: %s"), *RequestedPath));
+				return false;
+			}
+
+			FString Normalized = Trimmed;
+			FPaths::NormalizeFilename(Normalized);
+			if (IsDriveRelativeOutputPath(Normalized))
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("Drive-relative output_path is not allowed: %s"), *RequestedPath));
+				return false;
+			}
+			if (IsRootRelativeOutputPath(Normalized))
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("Root-relative output_path is not allowed; use a drive-qualified or UNC path: %s"), *RequestedPath));
+				return false;
+			}
+			const FString LeafName = FPaths::GetCleanFilename(Normalized);
+			if (LeafName.IsEmpty() || LeafName == TEXT(".") || LeafName == TEXT(".."))
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("output_path must include a file name: %s"), *RequestedPath));
+				return false;
+			}
+
+			FString ProjectDirPrefix = FPaths::ProjectDir();
+			FPaths::NormalizeFilename(ProjectDirPrefix);
+			if (!ProjectDirPrefix.IsEmpty() && !ProjectDirPrefix.EndsWith(TEXT("/")))
+			{
+				ProjectDirPrefix += TEXT("/");
+			}
+			// Engine helpers such as FPaths::ProjectSavedDir() already prepend FPaths::ProjectDir(), which can itself be BaseDir-relative.
+			const bool bAlreadyProjectPrefixed =
+				!ProjectDirPrefix.IsEmpty()
+				&& FPaths::IsRelative(ProjectDirPrefix)
+				&& Normalized.StartsWith(ProjectDirPrefix, ESearchCase::CaseSensitive);
+
+			FString Resolved = (FPaths::IsRelative(Normalized) && !bAlreadyProjectPrefixed)
+				? FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), Normalized))
+				: FPaths::ConvertRelativePathToFull(Normalized);
+			FPaths::NormalizeFilename(Resolved);
+			if (!FPaths::CollapseRelativeDirectories(Resolved))
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("output_path could not be normalized: %s"), *RequestedPath));
+				return false;
+			}
+			FPaths::RemoveDuplicateSlashes(Resolved);
+			if (IsUNCOutputPath(Normalized))
+			{
+				// RemoveDuplicateSlashes also collapses the leading "//" that marks a UNC path.
+				Resolved.InsertAt(0, TEXT('/'));
+			}
+
+			if (FPaths::GetCleanFilename(Resolved).IsEmpty() || IFileManager::Get().DirectoryExists(*Resolved))
+			{
+				OutError = FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("output_path must be a file path, not a directory: %s"), *RequestedPath));
+				return false;
+			}
+
+			OutPath = Resolved;
+			return true;
+		}
+	}
+
+	const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("CortexScreenshots"));
+	OutPath = Dir / FString::Printf(TEXT("%s_%s.png"), DefaultPrefix, *FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
+	FPaths::NormalizeFilename(OutPath);
+	FPaths::CollapseRelativeDirectories(OutPath);
+	FPaths::RemoveDuplicateSlashes(OutPath);
+	return true;
+}
+
+/**
+ * Forces the pixels opaque (scene and Slate back buffers carry no meaningful alpha), encodes them as PNG and writes
+ * the file. Returns false with OutError set on failure.
+ */
+bool WriteOpaquePng(TArray<FColor>& Pixels, const FIntPoint Size, const FString& OutputPath, FString& OutError)
+{
+	for (FColor& Pixel : Pixels)
+	{
+		Pixel.A = 255;
+	}
+
+	IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+	const TSharedPtr<IImageWrapper> PngWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
+	if (!PngWrapper.IsValid() ||
+		!PngWrapper->SetRaw(Pixels.GetData(), Pixels.Num() * sizeof(FColor), Size.X, Size.Y, ERGBFormat::BGRA, 8))
+	{
+		OutError = TEXT("Failed to encode PNG");
+		return false;
+	}
+
+	// SaveArrayToFile creates missing parent directories.
+	const TArray64<uint8>& Compressed = PngWrapper->GetCompressed();
+	if (!FFileHelper::SaveArrayToFile(Compressed, *OutputPath))
+	{
+		OutError = TEXT("Failed to write PNG file");
+		return false;
+	}
+	return true;
+}
+
+/**
+ * A graph editor positions its view over real time: it waits until its node widgets exist (a newly opened editor
+ * creates them over its first ticks), then scrolls to them with an active timer driven by frame delta time. Capture
+ * ticks Slate at roughly the editor frame rate, up to this budget, until every graph panel it shows is at rest.
+ */
+constexpr double GraphSettleBudgetSeconds = 2.0;
+constexpr float GraphSettleTickSeconds = 1.0f / 60.0f;
+
+enum class ECortexEditorPanel : uint8
+{
+	Window,
+	Editor,
+	Details,
+	Graph,
+};
+
+bool ParseEditorPanel(const FString& Name, ECortexEditorPanel& OutPanel)
+{
+	if (Name == TEXT("window"))
+	{
+		OutPanel = ECortexEditorPanel::Window;
+		return true;
+	}
+	if (Name == TEXT("editor"))
+	{
+		OutPanel = ECortexEditorPanel::Editor;
+		return true;
+	}
+	if (Name == TEXT("details"))
+	{
+		OutPanel = ECortexEditorPanel::Details;
+		return true;
+	}
+	if (Name == TEXT("graph"))
+	{
+		OutPanel = ECortexEditorPanel::Graph;
+		return true;
+	}
+	return false;
+}
+
+/** Collects widgets of Type under Root, not descending into a match. Only the live (painted) widget tree is walked. */
+void CollectWidgetsOfType(const TSharedRef<SWidget>& Root, const FName Type, TArray<TSharedRef<SWidget>>& OutWidgets)
+{
+	if (Root->GetType() == Type)
+	{
+		OutWidgets.Add(Root);
+		return;
+	}
+	FChildren* Children = Root->GetChildren();
+	if (Children == nullptr)
+	{
+		return;
+	}
+	for (int32 Index = 0; Index < Children->Num(); ++Index)
+	{
+		CollectWidgetsOfType(Children->GetChildAt(Index), Type, OutWidgets);
+	}
+}
+
+/** On-screen draw area of Widget, or 0 when it is not in a visible widget path of any window. */
+double GetVisibleWidgetArea(const TSharedRef<SWidget>& Widget)
+{
+	FWidgetPath Path;
+	if (!FSlateApplication::Get().GeneratePathToWidgetUnchecked(Widget, Path))
+	{
+		return 0.0;
+	}
+	const FVector2f Size = Path.FindArrangedWidget(Widget).Get(FArrangedWidget::GetNullWidget()).Geometry.GetDrawSize();
+	return static_cast<double>(Size.X) * static_cast<double>(Size.Y);
+}
+
+/** True while a graph editor under Widget still has a pending or running view movement. */
+bool HasMovingGraphPanel(const TSharedRef<SWidget>& Widget)
+{
+	TArray<TSharedRef<SWidget>> GraphEditors;
+	CollectWidgetsOfType(Widget, FName(TEXT("SGraphEditor")), GraphEditors);
+	for (const TSharedRef<SWidget>& GraphEditorWidget : GraphEditors)
+	{
+		const SNodePanel* Panel = StaticCastSharedRef<SGraphEditor>(GraphEditorWidget)->GetGraphPanel();
+		if (Panel != nullptr && (Panel->HasDeferredZoomDestination() || Panel->HasActiveTimers()))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Reads Target back through Slate, so UMG and every other widget drawn into the window is included. Refuses, with
+ * OutError set, a target that is in no live window, a window under a modal dialog, a hidden or minimized window, or a
+ * failed readback. Subject names the target in messages ("the details panel", "the PIE viewport").
+ */
+bool TakeSlateScreenshot(
+	FSlateApplication& Slate,
+	const TSharedRef<SWidget>& Target,
+	const FString& Subject,
+	TArray<FColor>& OutPixels,
+	FIntVector& OutSize,
+	TSharedPtr<SWindow>& OutWindow,
+	FCortexCommandResult& OutError)
+{
+	// Settle ticks process window messages: the window may have closed or the widget left it meanwhile.
+	// TakeScreenshot asserts on a widget that is in no live window, so the path is checked right before it.
+	OutWindow = GetVisibleWidgetArea(Target) > 0.0 ? Slate.FindWidgetWindow(Target) : nullptr;
+	if (!OutWindow.IsValid())
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::WidgetNotFound,
+			FString::Printf(TEXT("Cannot capture %s: it is not in an open editor window"), *Subject));
+		return false;
+	}
+	// TakeScreenshot reads back during its own draw of the window; a window that draw skips would leave the renderer
+	// holding the request (and a pointer to our pixel buffer) for a later frame, so such windows are refused first.
+	const TSharedPtr<SWindow> ModalWindow = Slate.GetActiveModalWindow();
+	if (ModalWindow.IsValid() && ModalWindow != OutWindow)
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::EditorBusy,
+			FString::Printf(TEXT("A modal dialog is open (%s); close it before capturing"), *ModalWindow->GetTitle().ToString()));
+		return false;
+	}
+	if (!OutWindow->IsVisible() || OutWindow->IsWindowMinimized())
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::ScreenshotFailed,
+			FString::Printf(TEXT("The window '%s' is hidden or minimized"), *OutWindow->GetTitle().ToString()));
+		return false;
+	}
+	if (!Slate.TakeScreenshot(Target, OutPixels, OutSize))
+	{
+		// Drop a request the renderer did not consume: target no window, so no frame writes into the sink.
+		static TArray<FColor> UnusedScreenshotSink;
+		if (FSlateRenderer* Renderer = Slate.GetRenderer())
+		{
+			Renderer->PrepareToTakeScreenshot(FIntRect(), &UnusedScreenshotSink, nullptr);
+		}
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::ScreenshotFailed,
+			FString::Printf(TEXT("Slate could not read back %s"), *Subject));
+		return false;
+	}
+	return true;
+}
+
+enum class ECortexScreenshotSource : uint8
+{
+	Auto,
+	Editor,
+	PIE,
+};
+
+bool ParseScreenshotSource(const FString& Name, ECortexScreenshotSource& OutSource)
+{
+	if (Name == TEXT("auto"))
+	{
+		OutSource = ECortexScreenshotSource::Auto;
+		return true;
+	}
+	if (Name == TEXT("editor"))
+	{
+		OutSource = ECortexScreenshotSource::Editor;
+		return true;
+	}
+	if (Name == TEXT("pie"))
+	{
+		OutSource = ECortexScreenshotSource::PIE;
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Captures the PIE viewport (selected-viewport and new-window PIE alike: GetPIEViewport covers both) through Slate,
+ * so UMG is part of the image. The PIE game camera's pose is not known here, so it is reported as unavailable.
+ */
+FCortexCommandResult CapturePIEViewport(const FString& OutputPath)
+{
+	if (!FSlateApplication::IsInitialized() || !FApp::CanEverRender())
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::EditorNotAvailable,
+			TEXT("The editor cannot render Slate windows in this process (no Slate application or -NullRHI)"));
+	}
+
+	// UGameViewportClient::Viewport is always an FSceneViewport (CreateGameViewport); that is the viewport GetPIEViewport returns.
+	FViewport* PIEViewport = GEditor->GetPIEViewport();
+	const FSceneViewport* PIESceneViewport = static_cast<const FSceneViewport*>(PIEViewport);
+	const TSharedPtr<SViewport> ViewportWidget = PIESceneViewport != nullptr ? PIESceneViewport->GetViewportWidget().Pin() : nullptr;
+	if (!ViewportWidget.IsValid())
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::ViewportNotFound,
+			TEXT("PIE is running but has no viewport widget to capture"));
+	}
+
+	FSlateApplication& Slate = FSlateApplication::Get();
+	// Arrange the widgets (a window that just opened) before measuring them.
+	Slate.Tick(ESlateTickType::All);
+
+	const double StartTime = FPlatformTime::Seconds();
+	TSharedPtr<SWindow> Window;
+	TArray<FColor> Pixels;
+	FIntVector CapturedSize = FIntVector::ZeroValue;
+	FCortexCommandResult ReadbackError;
+	if (!TakeSlateScreenshot(Slate, ViewportWidget.ToSharedRef(), TEXT("the PIE viewport"), Pixels, CapturedSize, Window, ReadbackError))
+	{
+		return ReadbackError;
+	}
+
+	const FIntPoint Size(CapturedSize.X, CapturedSize.Y);
+	Pixels.SetNum(Size.X * Size.Y);
+	FString WriteError;
+	if (!WriteOpaquePng(Pixels, Size, OutputPath, WriteError))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::ScreenshotFailed, WriteError);
+	}
+
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+	Data->SetStringField(TEXT("path"), OutputPath);
+	Data->SetNumberField(TEXT("width"), Size.X);
+	Data->SetNumberField(TEXT("height"), Size.Y);
+	Data->SetNumberField(TEXT("file_size_bytes"), static_cast<double>(IFileManager::Get().FileSize(*OutputPath)));
+	Data->SetNumberField(TEXT("capture_time_ms"), (FPlatformTime::Seconds() - StartTime) * 1000.0);
+	Data->SetStringField(TEXT("source"), TEXT("pie"));
+	Data->SetBoolField(TEXT("includes_ui"), true);
+	Data->SetStringField(TEXT("view"), TEXT("pie_game_camera"));
+	Data->SetBoolField(TEXT("pie_active"), true);
+	Data->SetBoolField(TEXT("camera_available"), false);
+	Data->SetStringField(TEXT("camera_provenance"), TEXT("unavailable"));
+	Data->SetStringField(TEXT("window_title"), Window->GetTitle().ToString());
+	return FCortexCommandRouter::Success(Data);
+}
+}
+
+FCortexCommandResult FCortexEditorViewportOps::GetViewportInfo(const TSharedPtr<FJsonObject>& Params)
+{
+	FString Target = TEXT("auto");
+	if (Params.IsValid() && Params->HasField(TEXT("target"))
+		&& (!Params->TryGetStringField(TEXT("target"), Target)
+			|| (Target != TEXT("auto") && Target != TEXT("editor") && Target != TEXT("pie"))))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("Invalid target: expected auto, editor, or pie"));
+	}
+
+	// The screenshot source and this readback must agree on which view is current: auto follows the session,
+	// and Simulate-In-Editor shows the editor camera, so it is not a PIE viewport.
+	const bool bSessionActive = GEditor != nullptr && GEditor->PlayWorld != nullptr;
+	const bool bPIEViewportActive = bSessionActive && !GEditor->bIsSimulatingInEditor;
+	const bool bUsePIE = Target == TEXT("pie") || (Target == TEXT("auto") && bPIEViewportActive);
+	if (Target == TEXT("pie") && !bPIEViewportActive)
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::PIENotActive,
+			TEXT("target=pie requires a running PIE session (not Simulate-In-Editor). Call start_pie first."));
+	}
+
+	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+	Data->SetStringField(TEXT("source"), bUsePIE ? TEXT("pie") : TEXT("editor"));
+	Data->SetBoolField(TEXT("pie_active"), bSessionActive);
+	Data->SetBoolField(TEXT("camera_available"), false);
+	Data->SetStringField(TEXT("camera_provenance"), TEXT("unavailable"));
 
 	TSharedPtr<FJsonObject> Resolution = MakeShared<FJsonObject>();
 	Resolution->SetNumberField(TEXT("x"), 0);
@@ -64,6 +511,53 @@ FCortexCommandResult FCortexEditorViewportOps::GetViewportInfo()
 	CameraRotation->SetNumberField(TEXT("yaw"), 0.0);
 	CameraRotation->SetNumberField(TEXT("roll"), 0.0);
 	Data->SetObjectField(TEXT("camera_rotation"), CameraRotation);
+
+	FCortexEditorCursorOps::WritePIEWindowDiagnostics(Data, FCortexEditorCursorOps::InspectPIEWindowState());
+
+	if (bUsePIE)
+	{
+		Data->SetStringField(TEXT("view_mode"), TEXT("game"));
+
+		FSceneViewport* PIEViewport = GEditor != nullptr
+			? static_cast<FSceneViewport*>(GEditor->GetPIEViewport())
+			: nullptr;
+		if (PIEViewport != nullptr)
+		{
+			const FIntPoint Size = PIEViewport->GetSizeXY();
+			Resolution->SetNumberField(TEXT("x"), Size.X);
+			Resolution->SetNumberField(TEXT("y"), Size.Y);
+
+			// capture_screenshot returns the client area; pixel (0, 0) in screen space is where it starts.
+			FVector2D Origin;
+			if (FCortexEditorCursorOps::TryViewportPixelToScreenPosition(FVector2D::ZeroVector, Origin))
+			{
+				TSharedPtr<FJsonObject> OriginObject = MakeShared<FJsonObject>();
+				OriginObject->SetNumberField(TEXT("x"), Origin.X);
+				OriginObject->SetNumberField(TEXT("y"), Origin.Y);
+				Data->SetObjectField(TEXT("viewport_origin"), OriginObject);
+			}
+		}
+
+		UWorld* PIEWorld = GEditor != nullptr ? GEditor->PlayWorld.Get() : nullptr;
+		APlayerController* PlayerController = PIEWorld != nullptr ? PIEWorld->GetFirstPlayerController() : nullptr;
+		APlayerCameraManager* CameraManager = PlayerController != nullptr ? PlayerController->PlayerCameraManager : nullptr;
+		if (CameraManager != nullptr)
+		{
+			const FVector ViewLoc = CameraManager->GetCameraLocation();
+			CameraLocation->SetNumberField(TEXT("x"), ViewLoc.X);
+			CameraLocation->SetNumberField(TEXT("y"), ViewLoc.Y);
+			CameraLocation->SetNumberField(TEXT("z"), ViewLoc.Z);
+
+			const FRotator ViewRot = CameraManager->GetCameraRotation();
+			CameraRotation->SetNumberField(TEXT("pitch"), ViewRot.Pitch);
+			CameraRotation->SetNumberField(TEXT("yaw"), ViewRot.Yaw);
+			CameraRotation->SetNumberField(TEXT("roll"), ViewRot.Roll);
+
+			Data->SetBoolField(TEXT("camera_available"), true);
+			Data->SetStringField(TEXT("camera_provenance"), TEXT("player_camera_manager"));
+		}
+		return FCortexCommandRouter::Success(Data);
+	}
 
 	const TSharedPtr<IAssetViewport> Viewport = GetActiveAssetViewport();
 	if (!Viewport.IsValid())
@@ -88,6 +582,9 @@ FCortexCommandResult FCortexEditorViewportOps::GetViewportInfo()
 	CameraRotation->SetNumberField(TEXT("pitch"), ViewRot.Pitch);
 	CameraRotation->SetNumberField(TEXT("yaw"), ViewRot.Yaw);
 	CameraRotation->SetNumberField(TEXT("roll"), ViewRot.Roll);
+
+	Data->SetBoolField(TEXT("camera_available"), true);
+	Data->SetStringField(TEXT("camera_provenance"), TEXT("editor_client"));
 
 	const EViewModeIndex CurrentViewMode = ViewportClient.GetViewMode();
 	FString ViewModeStr;
@@ -114,24 +611,55 @@ FCortexCommandResult FCortexEditorViewportOps::GetViewportInfo()
 
 FCortexCommandResult FCortexEditorViewportOps::CaptureScreenshot(const TSharedPtr<FJsonObject>& Params)
 {
+	ECortexScreenshotSource Source = ECortexScreenshotSource::Auto;
+	if (Params.IsValid() && Params->HasField(TEXT("source")))
+	{
+		FString SourceName;
+		if (!Params->TryGetStringField(TEXT("source"), SourceName) || !ParseScreenshotSource(SourceName, Source))
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+				FString::Printf(TEXT("source must be auto, editor or pie, got '%s'"), *SourceName));
+		}
+	}
+
+	// A live game viewport exists only while PIE plays: a Simulate-In-Editor session (or PIE ejected into SIE) keeps a
+	// play world but shows the editor camera, so it is not a PIE capture target.
+	const bool bPIERunning = GEditor != nullptr && GEditor->PlayWorld != nullptr && !GEditor->bIsSimulatingInEditor;
+	if (Source == ECortexScreenshotSource::PIE && !bPIERunning)
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::PIENotActive,
+			TEXT("source=pie requires a running PIE session (not Simulate-In-Editor). Call start_pie first."));
+	}
+
+	FString OutputPath;
+	FCortexCommandResult PathError;
+	if (!ResolveCaptureOutputPath(Params, TEXT("cortex"), OutputPath, PathError))
+	{
+		return PathError;
+	}
+
+	// auto: the PIE viewport (UI included) while PIE plays. When the Slate capture is unavailable (a process that cannot
+	// render Slate windows, a minimized or hidden window, a background tab, a modal dialog) the previous scene-only viewport
+	// readback below is kept; the response reports which source was read and whether UI is in the image. An explicit
+	// source=pie keeps its refusal.
+	if (bPIERunning && (Source == ECortexScreenshotSource::PIE || Source == ECortexScreenshotSource::Auto))
+	{
+		FCortexCommandResult PIEResult = CapturePIEViewport(OutputPath);
+		if (PIEResult.bSuccess || Source == ECortexScreenshotSource::PIE)
+		{
+			return PIEResult;
+		}
+		UE_LOG(LogCortexEditor, Log, TEXT("capture_screenshot auto: the Slate PIE capture was unavailable (%s: %s); using the scene readback"),
+			*PIEResult.ErrorCode, *PIEResult.ErrorMessage);
+	}
+
 	const TSharedPtr<IAssetViewport> Viewport = GetActiveAssetViewport();
 	if (!Viewport.IsValid() || Viewport->GetActiveViewport() == nullptr)
 	{
 		return FCortexCommandRouter::Error(
 			CortexErrorCodes::ViewportNotFound,
 			TEXT("No active editor viewport found"));
-	}
-
-	FString OutputPath;
-	if (Params.IsValid())
-	{
-		Params->TryGetStringField(TEXT("output_path"), OutputPath);
-	}
-	if (OutputPath.IsEmpty())
-	{
-		const FString Dir = FPaths::ProjectSavedDir() / TEXT("CortexScreenshots");
-		IFileManager::Get().MakeDirectory(*Dir, true);
-		OutputPath = Dir / FString::Printf(TEXT("cortex_%s.png"), *FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
 	}
 
 	FViewport* ActiveViewport = Viewport->GetActiveViewport();
@@ -167,30 +695,11 @@ FCortexCommandResult FCortexEditorViewportOps::CaptureScreenshot(const TSharedPt
 	}
 
 	// UE viewport scene renders with alpha=0 (alpha channel is used for
-	// depth/stencil internally). Force opaque so PNG doesn't appear transparent.
-	for (FColor& Pixel : Pixels)
+	// depth/stencil internally); WriteOpaquePng forces it opaque.
+	FString WriteError;
+	if (!WriteOpaquePng(Pixels, Size, OutputPath, WriteError))
 	{
-		Pixel.A = 255;
-	}
-
-	IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
-	const TSharedPtr<IImageWrapper> PngWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
-	if (!PngWrapper.IsValid() ||
-		!PngWrapper->SetRaw(Pixels.GetData(), Pixels.Num() * sizeof(FColor), Size.X, Size.Y, ERGBFormat::BGRA, 8))
-	{
-		return FCortexCommandRouter::Error(
-			CortexErrorCodes::ScreenshotFailed,
-			TEXT("Failed to encode PNG"));
-	}
-
-	const TArray64<uint8>& Compressed = PngWrapper->GetCompressed();
-	TArray<uint8> FileBytes;
-	FileBytes.Append(Compressed.GetData(), static_cast<int32>(Compressed.Num()));
-	if (!FFileHelper::SaveArrayToFile(FileBytes, *OutputPath))
-	{
-		return FCortexCommandRouter::Error(
-			CortexErrorCodes::ScreenshotFailed,
-			TEXT("Failed to write PNG file"));
+		return FCortexCommandRouter::Error(CortexErrorCodes::ScreenshotFailed, WriteError);
 	}
 
 	const double CaptureTimeMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
@@ -202,13 +711,15 @@ FCortexCommandResult FCortexEditorViewportOps::CaptureScreenshot(const TSharedPt
 	const bool bActiveGameViewport = ActiveViewport->IsPlayInEditorViewport();
 
 	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
-	Data->SetStringField(TEXT("path"), FPaths::ConvertRelativePathToFull(OutputPath));
+	Data->SetStringField(TEXT("path"), OutputPath);
 	Data->SetNumberField(TEXT("width"), Size.X);
 	Data->SetNumberField(TEXT("height"), Size.Y);
 	Data->SetNumberField(TEXT("file_size_bytes"), static_cast<double>(IFileManager::Get().FileSize(*OutputPath)));
 	Data->SetNumberField(TEXT("capture_time_ms"), CaptureTimeMs);
 	Data->SetStringField(TEXT("view"), bActiveGameViewport ? TEXT("pie_game_camera") : TEXT("editor_camera"));
 	Data->SetBoolField(TEXT("pie_active"), bPieActive);
+	Data->SetStringField(TEXT("source"), TEXT("editor"));
+	Data->SetBoolField(TEXT("includes_ui"), false);
 
 	if (bActiveGameViewport)
 	{
@@ -607,21 +1118,18 @@ FCortexCommandResult FCortexEditorViewportOps::FocusNode(const TSharedPtr<FJsonO
 			TEXT("Missing required params: asset_path and node_id"));
 	}
 
-	const FString PkgName = FPackageName::ObjectPathToPackageName(AssetPath);
-	if (!FindPackage(nullptr, *PkgName) && !FPackageName::DoesPackageExist(PkgName))
+	// Package path, Blueprint object path and generated class path of the same asset are accepted.
+	UObject* LoadedAsset = nullptr;
+	FString ResolvedPath;
+	const FCortexEditorUtils::EAssetPathStatus Status =
+		FCortexEditorUtils::FindAssetObject(AssetPath, UBlueprint::StaticClass(), LoadedAsset, ResolvedPath);
+	if (Status != FCortexEditorUtils::EAssetPathStatus::Found)
 	{
 		return FCortexCommandRouter::Error(
-			CortexErrorCodes::AssetNotFound,
-			FString::Printf(TEXT("Asset not found: %s"), *AssetPath));
-	}
-
-	UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, *AssetPath);
-	if (Blueprint == nullptr)
-	{
-		return FCortexCommandRouter::Error(
-			CortexErrorCodes::AssetNotFound,
+			CortexErrorCodes::BlueprintNotFound,
 			FString::Printf(TEXT("Could not load Blueprint: %s"), *AssetPath));
 	}
+	UBlueprint* Blueprint = Cast<UBlueprint>(LoadedAsset);
 
 	UEdGraph* TargetGraph = nullptr;
 	UEdGraphNode* TargetNode = nullptr;
@@ -641,5 +1149,192 @@ FCortexCommandResult FCortexEditorViewportOps::FocusNode(const TSharedPtr<FJsonO
 		TargetNode->GetNodeTitle(ENodeTitleType::ListView).ToString());
 	Data->SetStringField(TEXT("node_class"), TargetNode->GetClass()->GetName());
 
+	return FCortexCommandRouter::Success(Data);
+}
+
+FCortexCommandResult FCortexEditorViewportOps::CaptureEditorPanel(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	FString PanelName;
+	if (Params.IsValid())
+	{
+		Params->TryGetStringField(TEXT("asset_path"), AssetPath);
+		Params->TryGetStringField(TEXT("panel"), PanelName);
+	}
+	const bool bHasAsset = !AssetPath.IsEmpty();
+	if (PanelName.IsEmpty())
+	{
+		PanelName = bHasAsset ? TEXT("editor") : TEXT("window");
+	}
+	ECortexEditorPanel Panel = ECortexEditorPanel::Window;
+	if (!ParseEditorPanel(PanelName, Panel))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+			FString::Printf(TEXT("panel must be window, editor, details or graph, got '%s'"), *PanelName));
+	}
+	if (Panel == ECortexEditorPanel::Editor && !bHasAsset)
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("panel 'editor' requires asset_path"));
+	}
+
+	FString OutputPath;
+	FCortexCommandResult PathError;
+	if (!ResolveCaptureOutputPath(Params, TEXT("cortex_panel"), OutputPath, PathError))
+	{
+		return PathError;
+	}
+
+	if (!FSlateApplication::IsInitialized() || !FApp::CanEverRender())
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::EditorNotAvailable,
+			TEXT("The editor cannot render Slate windows in this process (no Slate application or -NullRHI)"));
+	}
+	FSlateApplication& Slate = FSlateApplication::Get();
+
+	// The root to search: the asset editor's tab content, or a top-level window.
+	TSharedPtr<SWidget> Root;
+	TSharedPtr<SWindow> RootWindow;
+	FString EditorName;
+	if (bHasAsset)
+	{
+		FString ErrorCode;
+		FString Failure;
+		UObject* Asset = FCortexEditorTurnaroundOps::OpenAssetInEditor(AssetPath, ErrorCode, Failure);
+		if (Asset == nullptr)
+		{
+			return FCortexCommandRouter::Error(ErrorCode, FString::Printf(TEXT("%s: %s"), *Failure, *AssetPath));
+		}
+		UAssetEditorSubsystem* AssetEditors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+		IAssetEditorInstance* Editor = AssetEditors->FindEditorForAsset(Asset, false);
+		const TSharedPtr<FTabManager> TabManager = Editor ? Editor->GetAssociatedTabManager() : nullptr;
+		const TSharedPtr<SDockTab> OwnerTab = TabManager.IsValid() ? TabManager->GetOwnerTab() : nullptr;
+		if (!OwnerTab.IsValid())
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::EditorNotAvailable,
+				FString::Printf(TEXT("The editor opened for %s has no Slate tab to capture"), *AssetPath));
+		}
+		EditorName = Editor->GetEditorName().ToString();
+		Root = OwnerTab->GetContent();
+	}
+	else
+	{
+		RootWindow = Slate.GetActiveTopLevelRegularWindow();
+		if (!RootWindow.IsValid())
+		{
+			// The editor is not the foreground application (an AI client drives it from another window).
+			RootWindow = FGlobalTabmanager::Get()->GetRootWindow();
+		}
+		if (!RootWindow.IsValid())
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::EditorNotAvailable, TEXT("No top-level editor window to capture"));
+		}
+		Root = RootWindow;
+	}
+
+	// Arrange the widgets (a newly opened editor's panels) before measuring them.
+	Slate.Tick(ESlateTickType::All);
+	const FString RootLabel = bHasAsset
+		? FString::Printf(TEXT("the asset editor of %s"), *AssetPath)
+		: FString::Printf(TEXT("the editor window '%s'"), *RootWindow->GetTitle().ToString());
+
+	TSharedPtr<SWidget> Target;
+	int32 MatchCount = 0;
+	if (Panel == ECortexEditorPanel::Details || Panel == ECortexEditorPanel::Graph)
+	{
+		const FName WidgetType = Panel == ECortexEditorPanel::Details ? FName(TEXT("SDetailsView")) : FName(TEXT("SGraphEditor"));
+		TArray<TSharedRef<SWidget>> Candidates;
+		CollectWidgetsOfType(Root.ToSharedRef(), WidgetType, Candidates);
+		double LargestArea = 0.0;
+		for (const TSharedRef<SWidget>& Candidate : Candidates)
+		{
+			const double Area = GetVisibleWidgetArea(Candidate);
+			if (Area <= 0.0)
+			{
+				continue;
+			}
+			++MatchCount;
+			if (Area > LargestArea)
+			{
+				LargestArea = Area;
+				Target = Candidate;
+			}
+		}
+		if (!Target.IsValid())
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::WidgetNotFound,
+				FString::Printf(TEXT("No visible %s panel (%s) in %s"), *PanelName, *WidgetType.ToString(), *RootLabel));
+		}
+	}
+	else if (GetVisibleWidgetArea(Root.ToSharedRef()) <= 0.0)
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::WidgetNotFound,
+			FString::Printf(TEXT("%s is not on screen"), *RootLabel));
+	}
+	else if (Panel == ECortexEditorPanel::Window && !RootWindow.IsValid())
+	{
+		Target = Slate.FindWidgetWindow(Root.ToSharedRef());
+	}
+	else
+	{
+		Target = Root;
+	}
+
+	// A graph panel may still move its view (to the nodes of a newly opened graph, or after focus_node): let it finish.
+	if (Target.IsValid() && HasMovingGraphPanel(Target.ToSharedRef()))
+	{
+		const double Deadline = FPlatformTime::Seconds() + GraphSettleBudgetSeconds;
+		while (HasMovingGraphPanel(Target.ToSharedRef()) && FPlatformTime::Seconds() < Deadline)
+		{
+			FPlatformProcess::Sleep(GraphSettleTickSeconds);
+			Slate.Tick(ESlateTickType::All);
+		}
+		if (HasMovingGraphPanel(Target.ToSharedRef()))
+		{
+			UE_LOG(LogCortexEditor, Log, TEXT("capture_editor_panel: a graph view in the %s panel was still moving after %.1f s; capturing it as is"),
+				*PanelName, GraphSettleBudgetSeconds);
+		}
+	}
+
+	// The settle ticks above process window messages, so the panel's window may have closed meanwhile.
+	if (!Target.IsValid())
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::WidgetNotFound, TEXT("The panel is not in an open editor window"));
+	}
+	const double StartTime = FPlatformTime::Seconds();
+	TSharedPtr<SWindow> Window;
+	TArray<FColor> Pixels;
+	FIntVector CapturedSize = FIntVector::ZeroValue;
+	FCortexCommandResult ReadbackError;
+	if (!TakeSlateScreenshot(Slate, Target.ToSharedRef(), FString::Printf(TEXT("the %s panel"), *PanelName), Pixels, CapturedSize, Window, ReadbackError))
+	{
+		return ReadbackError;
+	}
+
+	const FIntPoint Size(CapturedSize.X, CapturedSize.Y);
+	Pixels.SetNum(Size.X * Size.Y);
+	FString WriteError;
+	if (!WriteOpaquePng(Pixels, Size, OutputPath, WriteError))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::ScreenshotFailed, WriteError);
+	}
+
+	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+	Data->SetStringField(TEXT("path"), OutputPath);
+	Data->SetNumberField(TEXT("width"), Size.X);
+	Data->SetNumberField(TEXT("height"), Size.Y);
+	Data->SetNumberField(TEXT("file_size_bytes"), static_cast<double>(IFileManager::Get().FileSize(*OutputPath)));
+	Data->SetNumberField(TEXT("capture_time_ms"), (FPlatformTime::Seconds() - StartTime) * 1000.0);
+	Data->SetStringField(TEXT("panel"), PanelName);
+	Data->SetStringField(TEXT("widget_type"), Target->GetType().ToString());
+	Data->SetStringField(TEXT("window_title"), Window->GetTitle().ToString());
+	if (Panel == ECortexEditorPanel::Details || Panel == ECortexEditorPanel::Graph)
+	{
+		Data->SetNumberField(TEXT("match_count"), MatchCount);
+	}
+	if (bHasAsset)
+	{
+		Data->SetStringField(TEXT("asset_path"), AssetPath);
+		Data->SetStringField(TEXT("editor_name"), EditorName);
+	}
 	return FCortexCommandRouter::Success(Data);
 }

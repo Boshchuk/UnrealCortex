@@ -132,7 +132,7 @@ namespace
     FCortexBatchPreflightResult PreflightLevelOrganizationActor(const FCortexBatchMutationItem& Item)
     {
         FCortexCommandResult Error;
-        UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+        UWorld* World = FCortexLevelUtils::ResolveWorld(Item.Params, Error);
         if (!World)
         {
             return FCortexBatchPreflightResult::Error(Error.ErrorCode, Error.ErrorMessage, Error.ErrorDetails);
@@ -186,6 +186,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::AttachActor(const TSharedPtr<F
         {
             return ParseError;
         }
+        FCortexCommandResult WorldError;
+        if (!FCortexLevelUtils::ApplyWorldToBatchRequest(Params, Request, WorldError))
+        {
+            return WorldError;
+        }
 
         return MakeLevelOrganizationBatchCommandResult(FCortexBatchMutation::Run(
             Request,
@@ -195,22 +200,22 @@ FCortexCommandResult FCortexLevelOrganizationOps::AttachActor(const TSharedPtr<F
 
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorId;
     FString ParentId;
     if (!Params->TryGetStringField(TEXT("actor"), ActorId) || ActorId.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     if (!Params->TryGetStringField(TEXT("parent"), ParentId) || ParentId.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: parent"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: parent"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -231,7 +236,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::AttachActor(const TSharedPtr<F
     FString Socket;
     Params->TryGetStringField(TEXT("socket"), Socket);
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Attach Actor")));
+    FCortexLevelPIETransactionScope PIEScope(World);
+
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Attach Actor")),
+        FCortexLevelUtils::ShouldTransact(World));
     Actor->Modify();
     Actor->AttachToActor(Parent, FAttachmentTransformRules::KeepWorldTransform, FName(*Socket));
 
@@ -252,6 +261,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::DetachActor(const TSharedPtr<F
         {
             return ParseError;
         }
+        FCortexCommandResult WorldError;
+        if (!FCortexLevelUtils::ApplyWorldToBatchRequest(Params, Request, WorldError))
+        {
+            return WorldError;
+        }
 
         return MakeLevelOrganizationBatchCommandResult(FCortexBatchMutation::Run(
             Request,
@@ -261,17 +275,17 @@ FCortexCommandResult FCortexLevelOrganizationOps::DetachActor(const TSharedPtr<F
 
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorId;
     if (!Params->TryGetStringField(TEXT("actor"), ActorId) || ActorId.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -283,7 +297,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::DetachActor(const TSharedPtr<F
         return Error;
     }
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Detach Actor")));
+    FCortexLevelPIETransactionScope PIEScope(World);
+
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Detach Actor")),
+        FCortexLevelUtils::ShouldTransact(World));
     Actor->Modify();
     Actor->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
 
@@ -303,6 +321,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetTags(const TSharedPtr<FJson
         {
             return ParseError;
         }
+        FCortexCommandResult WorldError;
+        if (!FCortexLevelUtils::ApplyWorldToBatchRequest(Params, Request, WorldError))
+        {
+            return WorldError;
+        }
 
         return MakeLevelOrganizationBatchCommandResult(FCortexBatchMutation::Run(
             Request,
@@ -312,7 +335,7 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetTags(const TSharedPtr<FJson
 
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorId;
@@ -320,15 +343,15 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetTags(const TSharedPtr<FJson
 
     if (!Params->TryGetStringField(TEXT("actor"), ActorId) || ActorId.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     if (!Params->TryGetArrayField(TEXT("tags"), TagsJson) || !TagsJson)
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing required parameter: tags"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: tags"));
     }
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -346,7 +369,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetTags(const TSharedPtr<FJson
         Tags.Add(FName(*TagValue->AsString()));
     }
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Set Tags")));
+    FCortexLevelPIETransactionScope PIEScope(World);
+
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Set Tags")),
+        FCortexLevelUtils::ShouldTransact(World));
     Actor->Modify();
     Actor->Tags = Tags;
 
@@ -372,6 +399,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetFolder(const TSharedPtr<FJs
         {
             return ParseError;
         }
+        FCortexCommandResult WorldError;
+        if (!FCortexLevelUtils::ApplyWorldToBatchRequest(Params, Request, WorldError))
+        {
+            return WorldError;
+        }
 
         return MakeLevelOrganizationBatchCommandResult(FCortexBatchMutation::Run(
             Request,
@@ -381,19 +413,19 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetFolder(const TSharedPtr<FJs
 
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString ActorId;
     FString Folder;
     if (!Params->TryGetStringField(TEXT("actor"), ActorId) || ActorId.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: actor"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actor"));
     }
     Params->TryGetStringField(TEXT("folder"), Folder);
 
     FCortexCommandResult Error;
-    UWorld* World = FCortexLevelUtils::GetEditorWorld(Error);
+    UWorld* World = FCortexLevelUtils::ResolveWorld(Params, Error);
     if (!World)
     {
         return Error;
@@ -405,7 +437,11 @@ FCortexCommandResult FCortexLevelOrganizationOps::SetFolder(const TSharedPtr<FJs
         return Error;
     }
 
-    FScopedTransaction Transaction(FText::FromString(TEXT("Cortex: Set Folder")));
+    FCortexLevelPIETransactionScope PIEScope(World);
+
+    FScopedTransaction Transaction(
+        FText::FromString(TEXT("Cortex: Set Folder")),
+        FCortexLevelUtils::ShouldTransact(World));
     Actor->Modify();
     Actor->SetFolderPath(FName(*Folder));
 
@@ -422,13 +458,13 @@ FCortexCommandResult FCortexLevelOrganizationOps::GroupActors(const TSharedPtr<F
 {
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     const TArray<TSharedPtr<FJsonValue>>* ActorValues = nullptr;
     if (!Params->TryGetArrayField(TEXT("actors"), ActorValues) || !ActorValues)
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing required parameter: actors"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: actors"));
     }
 
     FCortexCommandResult Error;
@@ -472,13 +508,13 @@ FCortexCommandResult FCortexLevelOrganizationOps::UngroupActors(const TSharedPtr
 {
     if (!Params.IsValid())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, TEXT("Missing params"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing params"));
     }
 
     FString GroupId;
     if (!Params->TryGetStringField(TEXT("group"), GroupId) || GroupId.IsEmpty())
     {
-        return FCortexCommandRouter::Error(CortexErrorCodes::ActorNotFound, TEXT("Missing required parameter: group"));
+        return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required parameter: group"));
     }
 
     FCortexCommandResult Error;

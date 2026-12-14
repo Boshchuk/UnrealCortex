@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "CortexCommandRouter.h"
+#include "CortexEditorUtils.h"
 #include "CortexPropertyUtils.h"
 #include "WidgetBlueprint.h"
 #include "Animation/WidgetAnimation.h"
@@ -15,8 +16,14 @@ namespace CortexUMGUtils
     inline UWidgetBlueprint* LoadWidgetBlueprint(
         const FString& AssetPath, FCortexCommandResult& OutError)
     {
-        FString PkgName = FPackageName::ObjectPathToPackageName(AssetPath);
-        if (!FindPackage(nullptr, *PkgName) && !FPackageName::DoesPackageExist(PkgName))
+        // Package path, Widget Blueprint object path and generated class path are accepted.
+        UObject* LoadedAsset = nullptr;
+        FString ResolvedPath;
+        const FCortexEditorUtils::EAssetPathStatus Status =
+            FCortexEditorUtils::FindAssetObject(AssetPath, UWidgetBlueprint::StaticClass(), LoadedAsset, ResolvedPath);
+        if (Status == FCortexEditorUtils::EAssetPathStatus::Empty
+            || Status == FCortexEditorUtils::EAssetPathStatus::InvalidPackage
+            || Status == FCortexEditorUtils::EAssetPathStatus::PackageNotFound)
         {
             OutError = FCortexCommandRouter::Error(
                 CortexErrorCodes::BlueprintNotFound,
@@ -24,8 +31,7 @@ namespace CortexUMGUtils
             return nullptr;
         }
 
-        UObject* Obj = StaticLoadObject(UWidgetBlueprint::StaticClass(), nullptr, *AssetPath);
-        UWidgetBlueprint* WBP = Cast<UWidgetBlueprint>(Obj);
+        UWidgetBlueprint* WBP = Cast<UWidgetBlueprint>(LoadedAsset);
         if (!WBP)
         {
             OutError = FCortexCommandRouter::Error(
@@ -83,11 +89,40 @@ namespace CortexUMGUtils
         return FindWidgetByName(WidgetTree, Name) != nullptr;
     }
 
+    /**
+     * True when a detached object outered to the tree (for example a widget saved by an older remove)
+     * holds the name with a different class. Constructing on that name aborts in StaticAllocateObject;
+     * a same-class occupant, such as a widget whose creation was undone, is reused in place.
+     */
+    inline bool WidgetNameHeldByOtherClass(UWidgetTree* WidgetTree, const FString& Name, const UClass* WidgetClass)
+    {
+        if (!WidgetTree || Name.IsEmpty())
+        {
+            return false;
+        }
+        const UObject* Occupant = StaticFindObjectFast(UObject::StaticClass(), WidgetTree, FName(*Name));
+        return Occupant != nullptr && Occupant->GetClass() != WidgetClass;
+    }
+
+    /** Journals every object a widget property write changes: the asset, the widget and its slot. */
+    inline void ModifyWidgetForEdit(UWidgetBlueprint* WidgetBlueprint, UWidget* Widget)
+    {
+        WidgetBlueprint->Modify();
+        Widget->SetFlags(RF_Transactional);
+        Widget->Modify();
+        if (Widget->Slot)
+        {
+            Widget->Slot->SetFlags(RF_Transactional);
+            Widget->Slot->Modify();
+        }
+    }
+
     inline int32 CountWidgets(UWidget* Widget)
     {
         if (!Widget)
         {
-            return 0;
+            // A null panel slot still occupies a slot and is listed by the tree reader as a null node.
+            return 1;
         }
 
         int32 Count = 1;

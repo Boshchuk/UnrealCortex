@@ -1,15 +1,23 @@
 #include "Operations/CortexGraphNodeOps.h"
 #include "Operations/CortexGraphNodeContract.h"
 #include "Operations/CortexGraphPinDefaults.h"
+#include "Operations/CortexGraphPropertyAccess.h"
 #include "Operations/CortexGraphSymbolResolver.h"
 #include "CortexAssetFingerprint.h"
 #include "CortexBatchMutation.h"
+#include "CortexEngineCompat.h"
 #include "CortexGraphModule.h"
+#include "CortexGraphNodeVariation.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
 #include "CortexSerializer.h"
+#include "CortexGraphBindingStorage.h"
 #include "CortexEditorUtils.h"
+#include "CortexGraphExecCascade.h"
 #include "CortexGraphLayoutOps.h"
 #include "CortexBatchScope.h"
 #include "Engine/Blueprint.h"
+#include "Animation/AnimBlueprint.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
@@ -22,6 +30,7 @@
 #include "K2Node_VariableSet.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_Event.h"
+#include "K2Node_ComponentBoundEvent.h"
 #include "K2Node_ExecutionSequence.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Self.h"
@@ -54,6 +63,7 @@
 #include "UObject/SavePackage.h"
 #include "UObject/UObjectIterator.h"
 #include "NodeFactory.h"
+#include "Operations/CortexGraphOverrideEvents.h"
 #include "SGraphNode.h"
 
 namespace
@@ -70,21 +80,6 @@ FString GetGraphNodeWritableValidationPath(const FString& AssetPath)
 		? AssetPath.Mid(LevelBPPrefix.Len())
 		: AssetPath;
 	return FPackageName::ObjectPathToPackageName(NormalizeGraphBlueprintAssetPath(BlueprintPath));
-}
-
-bool DoesGraphBlueprintPackageExist(const FString& PackagePath)
-{
-	if (FindPackage(nullptr, *PackagePath) != nullptr)
-	{
-		return true;
-	}
-
-	FString PackageFilename;
-	return FPackageName::TryConvertLongPackageNameToFilename(
-			PackagePath,
-			PackageFilename,
-			FPackageName::GetAssetPackageExtension())
-		&& FPackageName::DoesPackageExist(PackagePath);
 }
 
 bool ValidateWritableGraphNodeBlueprintAssetPath(const FString& AssetPath, FCortexCommandResult& OutError)
@@ -131,6 +126,157 @@ bool ResolveMutableNodeGraph(
 	return true;
 }
 
+bool ParseNodePlacementRequestImpl(const TSharedPtr<FJsonObject>& Params, FCortexNodePlacementRequest& OutRequest, FCortexCommandResult& OutError)
+{
+	OutRequest = FCortexNodePlacementRequest();
+	if (!Params->HasField(TEXT("placement")))
+	{
+		return true;
+	}
+
+	const TSharedPtr<FJsonObject>* PlacementObject = nullptr;
+	if (!Params->TryGetObjectField(TEXT("placement"), PlacementObject) || PlacementObject == nullptr || !PlacementObject->IsValid())
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("placement must be an object {relative_to, side, gap?, offset?}"));
+		return false;
+	}
+	for (const auto& Pair : (*PlacementObject)->Values)
+	{
+		const FString Name = CortexEngineCompat::JsonKeyToString(Pair.Key);
+		if (Name != TEXT("relative_to") && Name != TEXT("side") && Name != TEXT("gap") && Name != TEXT("offset"))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+				FString::Printf(TEXT("Unknown placement field '%s'"), *Name));
+			return false;
+		}
+	}
+	if (Params->HasField(TEXT("position")))
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("placement and position are mutually exclusive"));
+		return false;
+	}
+
+	if (!(*PlacementObject)->TryGetStringField(TEXT("relative_to"), OutRequest.AnchorId) || OutRequest.AnchorId.IsEmpty())
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("placement.relative_to is required: the node_id or node_guid of the anchor node"));
+		return false;
+	}
+
+	FString SideText;
+	(*PlacementObject)->TryGetStringField(TEXT("side"), SideText);
+	if (SideText == TEXT("left"))
+	{
+		OutRequest.Side = ECortexNodePlacementSide::Left;
+	}
+	else if (SideText == TEXT("right"))
+	{
+		OutRequest.Side = ECortexNodePlacementSide::Right;
+	}
+	else if (SideText == TEXT("above"))
+	{
+		OutRequest.Side = ECortexNodePlacementSide::Above;
+	}
+	else if (SideText == TEXT("below"))
+	{
+		OutRequest.Side = ECortexNodePlacementSide::Below;
+	}
+	else
+	{
+		OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+			FString::Printf(TEXT("placement.side must be one of left, right, above, below (got '%s')"), *SideText));
+		return false;
+	}
+
+	if ((*PlacementObject)->HasField(TEXT("gap")))
+	{
+		double GapValue = 0.0;
+		if (!(*PlacementObject)->TryGetNumberField(TEXT("gap"), GapValue) || GapValue < 0.0 || GapValue > static_cast<double>(MAX_int32))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("placement.gap must be a number between 0 and 2147483647"));
+			return false;
+		}
+		OutRequest.Gap = FMath::RoundToInt(GapValue);
+	}
+
+	if ((*PlacementObject)->HasField(TEXT("offset")))
+	{
+		const TSharedPtr<FJsonObject>* OffsetObject = nullptr;
+		if (!(*PlacementObject)->TryGetObjectField(TEXT("offset"), OffsetObject) || OffsetObject == nullptr || !OffsetObject->IsValid()
+			|| !(*OffsetObject)->HasField(TEXT("x")) || !(*OffsetObject)->HasField(TEXT("y")))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("placement.offset must be an object with numeric x and y"));
+			return false;
+		}
+		int32 OffsetX = 0;
+		int32 OffsetY = 0;
+		if (!(*OffsetObject)->TryGetNumberField(TEXT("x"), OffsetX) || !(*OffsetObject)->TryGetNumberField(TEXT("y"), OffsetY))
+		{
+			OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("placement.offset x and y must be integers"));
+			return false;
+		}
+		for (const auto& Pair : (*OffsetObject)->Values)
+		{
+			const FString Name = CortexEngineCompat::JsonKeyToString(Pair.Key);
+			if (Name != TEXT("x") && Name != TEXT("y"))
+			{
+				OutError = FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+					FString::Printf(TEXT("Unknown placement.offset field '%s'"), *Name));
+				return false;
+			}
+		}
+		OutRequest.Offset = FIntPoint(OffsetX, OffsetY);
+	}
+
+	OutRequest.bRequested = true;
+	return true;
+}
+
+bool ComputeNodePlacementPositionImpl(UEdGraphNode* Anchor, const FIntPoint& AnchorSize, const FIntPoint& NewNodeSize, const FCortexNodePlacementRequest& Placement, FIntPoint& OutPosition)
+{
+	if (!Anchor)
+	{
+		return false;
+	}
+	int64 PlacedX = static_cast<int64>(Anchor->NodePosX) + Placement.Offset.X;
+	int64 PlacedY = static_cast<int64>(Anchor->NodePosY) + Placement.Offset.Y;
+	switch (Placement.Side)
+	{
+	case ECortexNodePlacementSide::Left:
+		PlacedX -= static_cast<int64>(Placement.Gap) + NewNodeSize.X;
+		break;
+	case ECortexNodePlacementSide::Right:
+		PlacedX += static_cast<int64>(AnchorSize.X) + Placement.Gap;
+		break;
+	case ECortexNodePlacementSide::Above:
+		PlacedY -= static_cast<int64>(Placement.Gap) + NewNodeSize.Y;
+		break;
+	case ECortexNodePlacementSide::Below:
+		PlacedY += static_cast<int64>(AnchorSize.Y) + Placement.Gap;
+		break;
+	}
+	if (PlacedX < MIN_int32 || PlacedX > MAX_int32 || PlacedY < MIN_int32 || PlacedY > MAX_int32)
+	{
+		return false;
+	}
+	OutPosition = FIntPoint(static_cast<int32>(PlacedX), static_cast<int32>(PlacedY));
+	return true;
+}
+
+/** The anchor of a placement: a node of Graph addressed by node_id (object name) or node_guid. */
+UEdGraphNode* FindPlacementAnchorNode(UEdGraph* Graph, const FString& AnchorId)
+{
+	FGuid AnchorGuid;
+	const bool bIsGuid = FGuid::Parse(AnchorId, AnchorGuid);
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		if (Node && (Node->GetName() == AnchorId || (bIsGuid && Node->NodeGuid == AnchorGuid)))
+		{
+			return Node;
+		}
+	}
+	return nullptr;
+}
+
 bool TryParseGraphKind(const FString& GraphKindString, ECortexGraphKind& OutKind)
 {
 	if (GraphKindString == TEXT("ubergraph"))
@@ -160,6 +306,37 @@ bool TryParseGraphKind(const FString& GraphKindString, ECortexGraphKind& OutKind
 	}
 
 	return false;
+}
+
+/**
+ * Resolve a reference literal of a legacy pin write to a live object. In-memory objects win; a disk
+ * load only happens when the package is actually available, so a mistyped path cannot emit
+ * SkipPackage warnings. An empty path or "None" is the null reference.
+ */
+UObject* ResolvePinReferenceObject(const FString& ReferencePath)
+{
+	const FString TrimmedPath = ReferencePath.TrimStartAndEnd();
+	if (TrimmedPath.IsEmpty() || TrimmedPath.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+	{
+		return nullptr;
+	}
+
+	if (UObject* InMemory = FindObject<UObject>(nullptr, *TrimmedPath))
+	{
+		return InMemory;
+	}
+
+	const FString PackageName = FPackageName::ObjectPathToPackageName(TrimmedPath);
+	const bool bPackageAvailable = !PackageName.IsEmpty()
+		&& (FindPackage(nullptr, *PackageName) != nullptr
+			|| FPackageName::DoesPackageExist(PackageName)
+			|| FPackageName::IsScriptPackage(PackageName));
+	if (!bPackageAvailable)
+	{
+		return nullptr;
+	}
+
+	return LoadObject<UObject>(nullptr, *TrimmedPath);
 }
 
 bool ResolveMutableNodeGraphForSetPinValue(
@@ -267,7 +444,7 @@ TSharedPtr<FJsonObject> AllocateProbePins(
 	// K2 nodes dereference the graph schema during AllocateDefaultPins/ReconstructNode; a null
 	// schema here would crash describe_node when construction params are provided.
 	ProbeGraph->Schema = UEdGraphSchema_K2::StaticClass();
-	UEdGraphNode* ProbeNode = NewObject<UEdGraphNode>(ProbeGraph, NodeClass, NAME_None, RF_Transient);
+	UEdGraphNode* ProbeNode = NewObject<UEdGraphNode>(ProbeGraph, FCortexGraphNodeContract::ResolveConstructionClass(NodeClass, NodeParams), NAME_None, RF_Transient);
 	FString ApplyError;
 	FCortexGraphNodeContract::ApplyNodeConstructionParams(ProbeGraph, ProbeNode, Blueprint, NodeParams, ApplyError);
 	if (ProbeNode->Pins.Num() == 0)
@@ -299,6 +476,16 @@ TSharedPtr<FJsonObject> AllocateProbePins(
 	return Pins;
 }
 
+}
+
+bool FCortexGraphNodeOps::ParseNodePlacementRequest(const TSharedPtr<FJsonObject>& Params, FCortexNodePlacementRequest& OutRequest, FCortexCommandResult& OutError)
+{
+	return ParseNodePlacementRequestImpl(Params, OutRequest, OutError);
+}
+
+bool FCortexGraphNodeOps::ComputeNodePlacementPosition(UEdGraphNode* Anchor, const FIntPoint& AnchorSize, const FIntPoint& NewNodeSize, const FCortexNodePlacementRequest& Placement, FIntPoint& OutPosition)
+{
+	return ComputeNodePlacementPositionImpl(Anchor, AnchorSize, NewNodeSize, Placement, OutPosition);
 }
 
 UBlueprint* FCortexGraphNodeOps::LoadBlueprint(const FString& AssetPath, FCortexCommandResult& OutError)
@@ -356,30 +543,29 @@ UBlueprint* FCortexGraphNodeOps::LoadBlueprint(const FString& AssetPath, FCortex
 		return LSB;
 	}
 
-	const FString NormalizedPath = NormalizeGraphBlueprintAssetPath(AssetPath);
-
-	// Check if package exists before LoadObject to avoid SkipPackage warnings
-	const FString PkgName = FPackageName::ObjectPathToPackageName(NormalizedPath);
-	if (!DoesGraphBlueprintPackageExist(PkgName))
+	// Package path, Blueprint object path and generated class path of the same asset are accepted.
+	UObject* LoadedAsset = nullptr;
+	FString ResolvedPath;
+	const FCortexEditorUtils::EAssetPathStatus Status =
+		FCortexEditorUtils::FindAssetObject(AssetPath, UBlueprint::StaticClass(), LoadedAsset, ResolvedPath);
+	if (Status == FCortexEditorUtils::EAssetPathStatus::WrongClass)
 	{
 		OutError = FCortexCommandRouter::Error(
-			CortexErrorCodes::AssetNotFound,
-			FString::Printf(TEXT("Blueprint not found: %s"), *NormalizedPath)
+			CortexErrorCodes::BlueprintNotFound,
+			FString::Printf(TEXT("Asset at path %s is not a Blueprint"), *AssetPath)
+		);
+		return nullptr;
+	}
+	if (Status != FCortexEditorUtils::EAssetPathStatus::Found)
+	{
+		OutError = FCortexCommandRouter::Error(
+			CortexErrorCodes::BlueprintNotFound,
+			FString::Printf(TEXT("Blueprint not found: %s"), *AssetPath)
 		);
 		return nullptr;
 	}
 
-	// A package path (/Game/X/BP_A) names the asset like every other Blueprint command accepts it: its object is the package's short name.
-	const FString ObjectPath = NormalizedPath.Contains(TEXT(".")) ? NormalizedPath : NormalizedPath + TEXT(".") + FPackageName::GetShortName(NormalizedPath);
-	UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, *ObjectPath);
-	if (Blueprint == nullptr)
-	{
-		OutError = FCortexCommandRouter::Error(
-			CortexErrorCodes::AssetNotFound,
-			FString::Printf(TEXT("Blueprint not found: %s"), *NormalizedPath)
-		);
-	}
-	return Blueprint;
+	return Cast<UBlueprint>(LoadedAsset);
 }
 
 void FCortexGraphNodeOps::EnumerateUserGraphs(const UBlueprint* Blueprint, TArray<FCortexGraphEntry>& OutEntries)
@@ -488,9 +674,12 @@ UEdGraph* FCortexGraphNodeOps::FindGraph(UBlueprint* Blueprint, const FString& G
 
 UEdGraphNode* FCortexGraphNodeOps::FindNode(UEdGraph* Graph, const FString& NodeId, FCortexCommandResult& OutError)
 {
+	// A node is addressed by its node_id (object name) or by its node_guid.
+	FGuid Guid;
+	const bool bIsGuid = FGuid::Parse(NodeId, Guid);
 	for (UEdGraphNode* Node : Graph->Nodes)
 	{
-		if (Node && Node->GetName() == NodeId)
+		if (Node && (Node->GetName() == NodeId || (bIsGuid && Node->NodeGuid == Guid)))
 		{
 			return Node;
 		}
@@ -501,6 +690,31 @@ UEdGraphNode* FCortexGraphNodeOps::FindNode(UEdGraph* Graph, const FString& Node
 		FString::Printf(TEXT("Node not found: %s"), *NodeId)
 	);
 	return nullptr;
+}
+
+/** The Slate desired size of a node body, rounded up: the estimate auto-layout and placement both use. */
+bool FCortexGraphNodeOps::EstimateNodeBodySize(UEdGraphNode* Node, FIntPoint& OutSize)
+{
+	const TSharedPtr<SGraphNode> Widget = FNodeFactory::CreateNodeWidget(Node);
+	if (!Widget.IsValid())
+	{
+		return false;
+	}
+	Widget->SlatePrepass(1.0f);
+	const FVector2D BodySize = Widget->GetDesiredSize();
+	OutSize.X = FMath::Max(1, FMath::CeilToInt(BodySize.X));
+	OutSize.Y = FMath::Max(1, FMath::CeilToInt(BodySize.Y));
+	return true;
+}
+
+bool FCortexGraphNodeOps::ValidateWritableAssetPath(const FString& AssetPath, FCortexCommandResult& OutError)
+{
+	return ValidateWritableGraphNodeBlueprintAssetPath(AssetPath, OutError);
+}
+
+bool FCortexGraphNodeOps::ResolveMutableGraph(UBlueprint* Blueprint, const FString& GraphName, UEdGraph*& OutGraph, FCortexCommandResult& OutError)
+{
+	return ResolveMutableNodeGraph(Blueprint, GraphName, OutGraph, OutError);
 }
 
 UEdGraphPin* FCortexGraphNodeOps::FindPin(UEdGraphNode* Node, const FString& PinName, FCortexCommandResult& OutError)
@@ -810,6 +1024,17 @@ FCortexCommandResult FCortexGraphNodeOps::SearchNodes(const TSharedPtr<FJsonObje
 	Params->TryGetStringField(TEXT("node_class"), NodeClass);
 	Params->TryGetStringField(TEXT("function_name"), FunctionName);
 	Params->TryGetStringField(TEXT("display_name"), DisplayName);
+	// query is the free-text spelling of the display-name substring filter.
+	if (Params->HasField(TEXT("query")))
+	{
+		if (Params->HasField(TEXT("display_name")))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				TEXT("query is an alias of display_name: pass one of them"));
+		}
+		Params->TryGetStringField(TEXT("query"), DisplayName);
+	}
 
 	FCortexCommandResult LoadError;
 	UBlueprint* Blueprint = LoadBlueprint(AssetPath, LoadError);
@@ -895,6 +1120,15 @@ FCortexCommandResult FCortexGraphNodeOps::SearchNodes(const TSharedPtr<FJsonObje
 			{
 				Entry->SetStringField(TEXT("subgraph_path"), GraphEntry.SubgraphPath);
 			}
+			if (const TSharedPtr<FJsonObject> PropertyAccess = FCortexGraphPropertyAccess::Describe(Node))
+			{
+				Entry->SetObjectField(TEXT("property_access"), PropertyAccess);
+			}
+			if (const UK2Node_ComponentBoundEvent* BoundEvent = Cast<UK2Node_ComponentBoundEvent>(Node))
+			{
+				Entry->SetStringField(TEXT("component_name"), BoundEvent->ComponentPropertyName.ToString());
+				Entry->SetStringField(TEXT("delegate_name"), BoundEvent->DelegatePropertyName.ToString());
+			}
 			ResultsArray.Add(MakeShared<FJsonValueObject>(Entry));
 		}
 	}
@@ -904,6 +1138,14 @@ FCortexCommandResult FCortexGraphNodeOps::SearchNodes(const TSharedPtr<FJsonObje
 	Data->SetNumberField(TEXT("count"), ResultsArray.Num());
 	FCortexGraphTree::AppendTruncation(Scope, Data);
 	return FCortexCommandRouter::Success(Data);
+}
+
+void FCortexGraphNodeOps::PlaceNewAnimNode(UEdGraphNode* Node)
+{
+	if (FCortexGraphBindingStorage::IsAnimNode(Node) && Node->GetTypedOuter<UAnimBlueprint>() != nullptr)
+	{
+		Node->PostPlacedNewNode();
+	}
 }
 
 FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>& Params)
@@ -936,6 +1178,13 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 	{
 		(*PosObj)->TryGetNumberField(TEXT("x"), PosX);
 		(*PosObj)->TryGetNumberField(TEXT("y"), PosY);
+	}
+
+	FCortexNodePlacementRequest Placement;
+	FCortexCommandResult PlacementError;
+	if (!ParseNodePlacementRequest(Params, Placement, PlacementError))
+	{
+		return PlacementError;
 	}
 
 	FCortexCommandResult LoadError;
@@ -996,6 +1245,45 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 		}
 	}
 
+	// The anchor is resolved (and, for right/below, measured) before anything is created, so a bad anchor adds nothing.
+	UEdGraphNode* PlacementAnchor = nullptr;
+	FIntPoint PlacementAnchorSize(0, 0);
+
+	// A node body is never wider or taller than this, so left/above placement can be range-checked before the node exists
+	// (creating a composite node also creates its bound graph, which removing the node would leave behind).
+	constexpr int32 PlacementMaxBodyExtent = 1000000;
+	auto TryComputePlacement = [&](const FIntPoint& NewNodeSize, FIntPoint& OutPosition) -> bool
+	{
+		return FCortexGraphNodeOps::ComputeNodePlacementPosition(
+			PlacementAnchor, PlacementAnchorSize, NewNodeSize, Placement, OutPosition);
+	};
+	const FString PlacementRangeMessage = TEXT("placement puts the node outside the supported coordinate range; use a smaller gap");
+	if (Placement.bRequested)
+	{
+		PlacementAnchor = FindPlacementAnchorNode(Graph, Placement.AnchorId);
+		if (PlacementAnchor == nullptr)
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::NodeNotFound,
+				FString::Printf(TEXT("placement.relative_to node not found in the resolved graph: %s"), *Placement.AnchorId));
+		}
+		if (Placement.Side == ECortexNodePlacementSide::Right || Placement.Side == ECortexNodePlacementSide::Below)
+		{
+			if (!FCortexGraphNodeOps::EstimateNodeBodySize(PlacementAnchor, PlacementAnchorSize))
+			{
+				return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+					FString::Printf(TEXT("Cannot measure graph node: %s"), *PlacementAnchor->GetName()));
+			}
+		}
+		// Refused before anything is created: right/below depend only on the anchor, left/above are checked against the
+		// maximum body extent, so the later positioning cannot leave the int32 range.
+		FIntPoint CheckPosition;
+		if (!TryComputePlacement(FIntPoint(PlacementMaxBodyExtent, PlacementMaxBodyExtent), CheckPosition))
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, PlacementRangeMessage);
+		}
+	}
+
 	UClass* NodeClass = ResolveNodeClass(NodeClassName);
 	if (NodeClass == nullptr)
 	{
@@ -1018,6 +1306,37 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 	{
 		return ContractError;
 	}
+	if (FCortexGraphPropertyAccess::IsPropertyAccessNode(NodeClass->GetDefaultObject<UEdGraphNode>())
+		&& !FCortexGraphPropertyAccess::ValidateGraph(Blueprint, Graph, ContractError))
+	{
+		return ContractError;
+	}
+	if (NodeClass->IsChildOf<UK2Node_FunctionResult>()
+		&& !NodeClass->GetDefaultObject<UEdGraphNode>()->IsCompatibleWithGraph(Graph))
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidOperation,
+			FString::Printf(TEXT("Node class '%s' is only compatible with Blueprint function graphs"), *NodeClassName));
+	}
+	if (NodeClass->IsChildOf<UK2Node_ComponentBoundEvent>())
+	{
+		// A bound event is an event node: it belongs on an ubergraph page. Planning already applies
+		// the same compatibility rule to patches; add_node must not mint a node that cannot compile.
+		const UEdGraphNode* ClassDefault = NodeClass->GetDefaultObject<UEdGraphNode>();
+		if (ClassDefault == nullptr || !ClassDefault->IsCompatibleWithGraph(Graph))
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidOperation,
+				FString::Printf(TEXT("Node class '%s' is only compatible with event (ubergraph) graphs; graph '%s' is not one"),
+					*NodeClassName, *Graph->GetName()));
+		}
+
+		FCortexCommandResult DuplicateError;
+		if (!FCortexGraphNodeContract::RejectDuplicateComponentBoundEvent(Blueprint, NodeConstructionParams, DuplicateError))
+		{
+			return DuplicateError;
+		}
+	}
 
 	FScopedTransaction Transaction(FText::FromString(
 		FString::Printf(TEXT("Cortex: Add node %s"), *NodeClassName)
@@ -1025,7 +1344,7 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 
 	Graph->Modify();
 
-	UEdGraphNode* NewNode = NewObject<UEdGraphNode>(Graph, NodeClass);
+	UEdGraphNode* NewNode = NewObject<UEdGraphNode>(Graph, FCortexGraphNodeContract::ResolveConstructionClass(NodeClass, NodeConstructionParams));
 	NewNode->CreateNewGuid();
 	NewNode->NodePosX = PosX;
 	NewNode->NodePosY = PosY;
@@ -1038,6 +1357,8 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, ApplyError);
 	}
 
+	FCortexGraphNodeOps::PlaceNewAnimNode(NewNode);
+
 	if (NewNode->Pins.Num() == 0)
 	{
 		NewNode->AllocateDefaultPins();
@@ -1046,12 +1367,39 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 	// Special setup for composite nodes: PostPlacedNewNode creates the BoundGraph
 	// and its tunnel entry/exit nodes. Without this call BoundGraph remains null and
 	// ResolveSubgraph cannot traverse into the composite.
-	UK2Node_Composite* CompositeNewNode = Cast<UK2Node_Composite>(NewNode);
-	if (CompositeNewNode)
+	if (UK2Node_Composite* CompositeNewNode = Cast<UK2Node_Composite>(NewNode))
 	{
 		CompositeNewNode->PostPlacedNewNode();
 		// Re-allocate pins after PostPlacedNewNode so the entry/exit tunnel pins are present
 		CompositeNewNode->AllocateDefaultPins();
+	}
+	else if (UK2Node_FunctionResult* ResultNewNode = Cast<UK2Node_FunctionResult>(NewNode))
+	{
+		// PostPlacedNewNode runs SyncWithEntryNode and SyncWithPrimaryResultNode so the
+		// added result node inherits the function signature and user-defined output pins.
+		ResultNewNode->PostPlacedNewNode();
+	}
+
+	if (Placement.bRequested)
+	{
+		// The new node's body is measured for left/above; when no widget can be built a default body is assumed. Either way
+		// the size is capped at the extent the range check above used, so the position below is always in range.
+		FIntPoint NewNodeSize(0, 0);
+		if (Placement.Side == ECortexNodePlacementSide::Left || Placement.Side == ECortexNodePlacementSide::Above)
+		{
+			if (!FCortexGraphNodeOps::EstimateNodeBodySize(NewNode, NewNodeSize))
+			{
+				NewNodeSize = FIntPoint(200, 100);
+			}
+			NewNodeSize.X = FMath::Min(NewNodeSize.X, PlacementMaxBodyExtent);
+			NewNodeSize.Y = FMath::Min(NewNodeSize.Y, PlacementMaxBodyExtent);
+		}
+		FIntPoint PlacedPosition;
+		if (TryComputePlacement(NewNodeSize, PlacedPosition))
+		{
+			NewNode->NodePosX = PlacedPosition.X;
+			NewNode->NodePosY = PlacedPosition.Y;
+		}
 	}
 
 	// Record the mutation for failure-atomic batch rollback: a failing batch removes every
@@ -1163,6 +1511,21 @@ FCortexCommandResult FCortexGraphNodeOps::AddNode(const TSharedPtr<FJsonObject>&
 	Data->SetStringField(TEXT("class"), AddedNodeClass);
 	Data->SetStringField(TEXT("node_class"), AddedNodeClass);
 	Data->SetStringField(TEXT("display_name"), NewNode->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+	if (const UK2Node_ComponentBoundEvent* BoundEvent = Cast<UK2Node_ComponentBoundEvent>(NewNode))
+	{
+		Data->SetStringField(TEXT("component_name"), BoundEvent->ComponentPropertyName.ToString());
+		Data->SetStringField(TEXT("delegate_name"), BoundEvent->DelegatePropertyName.ToString());
+	}
+	{
+		TSharedRef<FJsonObject> FinalPosition = MakeShared<FJsonObject>();
+		FinalPosition->SetNumberField(TEXT("x"), NewNode->NodePosX);
+		FinalPosition->SetNumberField(TEXT("y"), NewNode->NodePosY);
+		Data->SetObjectField(TEXT("position"), FinalPosition);
+	}
+	if (const TSharedPtr<FJsonObject> PropertyAccess = FCortexGraphPropertyAccess::Describe(NewNode))
+	{
+		Data->SetObjectField(TEXT("property_access"), PropertyAccess);
+	}
 
 	TArray<TSharedPtr<FJsonValue>> PinsArray;
 	for (UEdGraphPin* Pin : NewNode->Pins)
@@ -1201,9 +1564,14 @@ FCortexCommandResult FCortexGraphNodeOps::DescribeNode(const TSharedPtr<FJsonObj
 	const FCortexNodeConstructionContract Contract = FCortexGraphNodeContract::Describe(NodeClassName);
 	if (!Contract.bSupported)
 	{
-		return FCortexCommandRouter::Error(
-			CortexErrorCodes::InvalidField,
-			FString::Printf(TEXT("Node class not supported: %s"), *NodeClassName));
+		const FString Message = Contract.Prerequisites.IsEmpty()
+			? FString::Printf(TEXT("Node class not supported: %s"), *NodeClassName)
+			: FString::Printf(TEXT("Node class not supported: %s. %s"), *NodeClassName, *Contract.Prerequisites);
+		TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+		Details->SetStringField(TEXT("field"), TEXT("node_class"));
+		Details->SetStringField(TEXT("message"), Message);
+		Details->SetObjectField(TEXT("describe_node"), Contract.ToJson());
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, Message, Details);
 	}
 
 	TSharedPtr<FJsonObject> Data = Contract.ToJson();
@@ -1225,13 +1593,14 @@ FCortexCommandResult FCortexGraphNodeOps::DescribeNode(const TSharedPtr<FJsonObj
 	{
 		Data->SetStringField(TEXT("validation_status"), TEXT("family_only"));
 
-		if (bHasParams)
+		// A Property Access path only resolves from a real Anim Blueprint class, so it is never probed without one.
+		if (bHasParams && !FCortexGraphPropertyAccess::IsPropertyAccessNode(NodeClass ? NodeClass->GetDefaultObject<UEdGraphNode>() : nullptr))
 		{
 			// Family-only probe without asset context: for static libraries or standalone nodes
 			UBlueprint* ProbeOwner = NewObject<UBlueprint>(GetTransientPackage(), UBlueprint::StaticClass());
 			ProbeOwner->AddToRoot();
 			ProbeOwner->ParentClass = AActor::StaticClass();
-			FKismetEditorUtilities::CompileBlueprint(ProbeOwner);
+			FKismetEditorUtilities::CompileBlueprint(ProbeOwner, EBlueprintCompileOptions::SkipSave);
 			if (TSharedPtr<FJsonObject> Pins = AllocateProbePins(ProbeOwner, NodeClassName, NodeParams, NodeClass))
 			{
 				const TArray<TSharedPtr<FJsonValue>>* PinArray = nullptr;
@@ -1267,6 +1636,7 @@ FCortexCommandResult FCortexGraphNodeOps::DescribeNode(const TSharedPtr<FJsonObj
 	const TSharedPtr<FJsonObject>* TargetObjPtr = nullptr;
 	const bool bHasTarget = Params->TryGetObjectField(TEXT("target"), TargetObjPtr) && TargetObjPtr != nullptr && (*TargetObjPtr).IsValid();
 	TSharedPtr<FJsonObject> ResolvedTargetObj;
+	const UEdGraph* ResolvedTargetGraph = nullptr;
 
 	if (bHasTarget)
 	{
@@ -1365,6 +1735,7 @@ FCortexCommandResult FCortexGraphNodeOps::DescribeNode(const TSharedPtr<FJsonObj
 						FString::Printf(TEXT("Graph kind mismatch: specified '%s' but graph is '%s'"), *TargetKind, *Resolved->Kind));
 				}
 
+				ResolvedTargetGraph = Resolved->Graph;
 				ResolvedTargetObj = MakeShared<FJsonObject>();
 				ResolvedTargetObj->SetStringField(TEXT("graph_guid"), Resolved->Graph->GraphGuid.ToString());
 				ResolvedTargetObj->SetStringField(TEXT("graph_name"), Resolved->Graph->GetName());
@@ -1380,6 +1751,7 @@ FCortexCommandResult FCortexGraphNodeOps::DescribeNode(const TSharedPtr<FJsonObj
 
 		if (FoundGraph != nullptr)
 		{
+			ResolvedTargetGraph = FoundGraph;
 			if (FoundKind == ECortexGraphKind::Delegate || !IsMutableGraphKind(FoundKind))
 			{
 				return FCortexCommandRouter::Error(
@@ -1405,13 +1777,18 @@ FCortexCommandResult FCortexGraphNodeOps::DescribeNode(const TSharedPtr<FJsonObj
 	{
 		return ValidateError;
 	}
+	if (FCortexGraphPropertyAccess::IsPropertyAccessNode(NodeClass ? NodeClass->GetDefaultObject<UEdGraphNode>() : nullptr)
+		&& !FCortexGraphPropertyAccess::ValidateGraph(Blueprint, ResolvedTargetGraph, ValidateError))
+	{
+		return ValidateError;
+	}
 
 	// Populate resolved symbol if applicable
 	FName FamilyName;
 	UClass* DummyClass = nullptr;
 	FCortexGraphNodeContract::ResolveFamily(NodeClassName, FamilyName, DummyClass);
 
-	if (FamilyName == FName("CallFunction") || FamilyName == FName("Event"))
+	if (FamilyName == FName("CallFunction") || FamilyName == FName("Message") || FamilyName == FName("Event"))
 	{
 		FCortexResolvedSymbol Symbol;
 		FCortexCommandResult SymError;
@@ -1488,6 +1865,63 @@ bool FCortexGraphNodeOps::ShouldSkipPinCompact(const UEdGraphPin* Pin)
 		&& Pin->DefaultObject == nullptr;
 }
 
+namespace
+{
+	/**
+	 * The value the compiler uses for an unconnected input pin whose stored DefaultValue is empty: the
+	 * K2 schema's per-type default (UEdGraphSchema_K2::SetPinAutogeneratedDefaultValueBasedOnType).
+	 * The compiler reads the literal from UEdGraphPin::GetDefaultAsString (DefaultValue), never from
+	 * AutogeneratedDefaultValue, so a cleared pin does not fall back to its autogenerated value.
+	 * Returns empty when the pin is not an unconnected input with an empty default, or has no
+	 * reportable literal (object, text, string, container, enum, wildcard).
+	 */
+	FString ResolveEffectiveDefault(const UEdGraphPin& Pin)
+	{
+		if (Pin.Direction != EGPD_Input
+			|| Pin.LinkedTo.Num() > 0
+			|| !Pin.DefaultValue.IsEmpty()
+			|| Pin.DefaultObject != nullptr
+			|| !Pin.DefaultTextValue.IsEmpty()
+			|| Pin.PinType.IsContainer())
+		{
+			return FString();
+		}
+
+		const FName Category = Pin.PinType.PinCategory;
+		if (Category == UEdGraphSchema_K2::PC_Real)
+		{
+			return TEXT("0.0");
+		}
+		if (Category == UEdGraphSchema_K2::PC_Int || Category == UEdGraphSchema_K2::PC_Int64)
+		{
+			return TEXT("0");
+		}
+		if (Category == UEdGraphSchema_K2::PC_Byte)
+		{
+			return Pin.PinType.PinSubCategoryObject.IsValid() ? FString() : FString(TEXT("0"));
+		}
+		if (Category == UEdGraphSchema_K2::PC_Boolean)
+		{
+			return TEXT("false");
+		}
+		if (Category == UEdGraphSchema_K2::PC_Name)
+		{
+			return TEXT("None");
+		}
+		if (Category == UEdGraphSchema_K2::PC_Struct)
+		{
+			const UObject* StructType = Pin.PinType.PinSubCategoryObject.Get();
+			if (StructType == TBaseStructure<FVector>::Get()
+				|| StructType == TVariantStructure<FVector3f>::Get()
+				|| StructType == TBaseStructure<FRotator>::Get())
+			{
+				return TEXT("0, 0, 0");
+			}
+		}
+		return FString();
+	}
+}
+
 TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializePin(
 	const UEdGraphPin* Pin,
 	bool bDetailed,
@@ -1498,8 +1932,17 @@ TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializePin(
 	PinEntry->SetStringField(TEXT("name"), Pin->PinName.ToString());
 	PinEntry->SetStringField(TEXT("direction"), Pin->Direction == EGPD_Input ? TEXT("input") : TEXT("output"));
 	PinEntry->SetStringField(TEXT("type"), Pin->PinType.PinCategory.ToString());
-	PinEntry->SetStringField(TEXT("category"), Pin->PinType.PinCategory.ToString());
-	PinEntry->SetStringField(TEXT("subcategory"), Pin->PinType.PinSubCategory.ToString());
+	// Compact mode omits default-valued fields (issue #225): category duplicates type, and an
+	// empty subcategory carries no information. Verbose mode keeps every field.
+	if (!bCompact)
+	{
+		PinEntry->SetStringField(TEXT("category"), Pin->PinType.PinCategory.ToString());
+		PinEntry->SetStringField(TEXT("subcategory"), Pin->PinType.PinSubCategory.ToString());
+	}
+	else if (!Pin->PinType.PinSubCategory.IsNone())
+	{
+		PinEntry->SetStringField(TEXT("subcategory"), Pin->PinType.PinSubCategory.ToString());
+	}
 
 	FString SubCategoryObjectPath;
 	if (Pin->PinType.PinSubCategoryObject.IsValid())
@@ -1522,7 +1965,10 @@ TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializePin(
 			}
 		}
 	}
-	PinEntry->SetStringField(TEXT("sub_category_object"), SubCategoryObjectPath);
+	if (!bCompact || !SubCategoryObjectPath.IsEmpty())
+	{
+		PinEntry->SetStringField(TEXT("sub_category_object"), SubCategoryObjectPath);
+	}
 
 	FString ContainerTypeStr = TEXT("none");
 	switch (Pin->PinType.ContainerType)
@@ -1539,7 +1985,10 @@ TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializePin(
 	default:
 		break;
 	}
-	PinEntry->SetStringField(TEXT("container_type"), ContainerTypeStr);
+	if (!bCompact || ContainerTypeStr != TEXT("none"))
+	{
+		PinEntry->SetStringField(TEXT("container_type"), ContainerTypeStr);
+	}
 
 	if (Pin->PinType.ContainerType == EPinContainerType::Map || !Pin->PinType.PinValueType.TerminalCategory.IsNone())
 	{
@@ -1552,10 +2001,22 @@ TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializePin(
 		PinEntry->SetObjectField(TEXT("map_terminal_type"), TermObj);
 	}
 
-	PinEntry->SetBoolField(TEXT("is_reference"), (bool)Pin->PinType.bIsReference);
-	PinEntry->SetBoolField(TEXT("is_const"), (bool)Pin->PinType.bIsConst);
-	PinEntry->SetBoolField(TEXT("is_advanced"), (bool)Pin->bAdvancedView);
-	PinEntry->SetBoolField(TEXT("is_hidden"), (bool)Pin->bHidden);
+	if (!bCompact || Pin->PinType.bIsReference)
+	{
+		PinEntry->SetBoolField(TEXT("is_reference"), (bool)Pin->PinType.bIsReference);
+	}
+	if (!bCompact || Pin->PinType.bIsConst)
+	{
+		PinEntry->SetBoolField(TEXT("is_const"), (bool)Pin->PinType.bIsConst);
+	}
+	if (!bCompact || Pin->bAdvancedView)
+	{
+		PinEntry->SetBoolField(TEXT("is_advanced"), (bool)Pin->bAdvancedView);
+	}
+	if (!bCompact || Pin->bHidden)
+	{
+		PinEntry->SetBoolField(TEXT("is_hidden"), (bool)Pin->bHidden);
+	}
 
 	if (Pin->Direction == EGPD_Input)
 	{
@@ -1660,14 +2121,30 @@ TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializePin(
 	{
 		const bool bIsConnected = Pin->LinkedTo.Num() > 0;
 
-		// In compact mode, omit false is_connected and empty default_value
-		if (!bCompact || !Pin->DefaultValue.IsEmpty())
+		// Object and class pins keep their selected value in DefaultObject; DefaultValue can still hold the
+		// stale literal "None". Publish the reference the compiler uses, matching default_descriptor.path.
+		FString EffectiveDefaultValue = Pin->DefaultValue;
+		if (Pin->DefaultObject != nullptr
+			&& (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Object
+				|| Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Class))
 		{
-			PinEntry->SetStringField(TEXT("default_value"), Pin->DefaultValue);
+			EffectiveDefaultValue = Pin->DefaultObject->GetPathName();
+		}
+		// In compact mode, omit false is_connected and empty default_value
+		if (!bCompact || !EffectiveDefaultValue.IsEmpty())
+		{
+			PinEntry->SetStringField(TEXT("default_value"), EffectiveDefaultValue);
 		}
 		if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Text && !Pin->DefaultTextValue.IsEmpty())
 		{
 			PinEntry->SetObjectField(TEXT("default_text_value"), FCortexSerializer::TextToJson(Pin->DefaultTextValue));
+		}
+		// An empty default_value on an unconnected input is ambiguous (stored empty vs. not reported), so
+		// state the value the compiler will use. Additive: default_value keeps reporting the stored value.
+		const FString EffectiveDefault = ResolveEffectiveDefault(*Pin);
+		if (!EffectiveDefault.IsEmpty())
+		{
+			PinEntry->SetStringField(TEXT("effective_default"), EffectiveDefault);
 		}
 		if (!bCompact || bIsConnected)
 		{
@@ -1749,6 +2226,35 @@ TSharedRef<FJsonObject> FCortexGraphNodeOps::SerializeNode(const UEdGraphNode* N
 	if (Node->GetClass() == UK2Node_Tunnel::StaticClass())
 	{
 		Entry->SetBoolField(TEXT("is_tunnel_boundary"), true);
+	}
+
+	if (const TSharedPtr<FJsonObject> PropertyAccess = FCortexGraphPropertyAccess::Describe(Node))
+	{
+		Entry->SetObjectField(TEXT("property_access"), PropertyAccess);
+	}
+
+	// A component-bound event's title is the delegate/component pair, but the binding is the node's
+	// identity: publish it as fields so readback never depends on the display string.
+	if (const UK2Node_ComponentBoundEvent* BoundEvent = Cast<UK2Node_ComponentBoundEvent>(Node))
+	{
+		Entry->SetStringField(TEXT("component_name"), BoundEvent->ComponentPropertyName.ToString());
+		Entry->SetStringField(TEXT("delegate_name"), BoundEvent->DelegatePropertyName.ToString());
+	}
+
+	// The bound function of a Create Event node is not part of its title ("Create Event"), so it is
+	// published as a field; the scope class is the class the function is looked up on.
+	if (const UK2Node_CreateDelegate* CreateDelegate = Cast<UK2Node_CreateDelegate>(Node))
+	{
+		Entry->SetStringField(TEXT("function_name"), CreateDelegate->GetFunctionName().ToString());
+		const UClass* ScopeClass = CreateDelegate->GetScopeClass();
+		Entry->SetStringField(TEXT("scope_class"), ScopeClass ? ScopeClass->GetPathName() : FString());
+	}
+
+	// A Variable Get node is pure, or executes as a branch / validated-object check; the title and
+	// the pure-looking class name do not tell which.
+	if (Cast<UK2Node_VariableGet>(Node))
+	{
+		Entry->SetStringField(TEXT("variation"), FCortexGraphNodeVariation::GetVariableGetVariation(Node));
 	}
 
 	if (bIncludePins)
@@ -1859,6 +2365,266 @@ FCortexCommandResult FCortexGraphNodeOps::RemoveNode(const TSharedPtr<FJsonObjec
 	UE_LOG(LogCortexGraph, Log, TEXT("Removed node %s from graph %s (%d pins disconnected)"),
 		*NodeId, *Graph->GetName(), DisconnectedPins);
 
+	return FCortexCommandRouter::Success(Data);
+}
+
+FCortexCommandResult FCortexGraphNodeOps::RemoveNodes(const TSharedPtr<FJsonObject>& Params)
+{
+	FString AssetPath;
+	if (!Params.IsValid() || !Params->TryGetStringField(TEXT("asset_path"), AssetPath))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("Missing required param: asset_path"));
+	}
+
+	const bool bHasNodeIds = Params->HasField(TEXT("node_ids"));
+	const bool bHasKeepIds = Params->HasField(TEXT("keep_node_ids"));
+	if (bHasNodeIds == bHasKeepIds)
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			TEXT("Exactly one of node_ids (remove these nodes) or keep_node_ids (remove every other node) is required"));
+	}
+
+	const TCHAR* const IdField = bHasNodeIds ? TEXT("node_ids") : TEXT("keep_node_ids");
+	const TArray<TSharedPtr<FJsonValue>>* IdValues = nullptr;
+	if (!Params->TryGetArrayField(IdField, IdValues) || IdValues == nullptr || IdValues->Num() == 0)
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::InvalidField,
+			FString::Printf(TEXT("%s must be a non-empty array of node identifiers"), IdField));
+	}
+	TArray<FString> RequestedIds;
+	for (const TSharedPtr<FJsonValue>& Value : *IdValues)
+	{
+		FString Id;
+		if (!Value.IsValid() || !Value->TryGetString(Id) || Id.IsEmpty())
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidField,
+				FString::Printf(TEXT("%s entries must be non-empty node identifier strings"), IdField));
+		}
+		RequestedIds.AddUnique(Id);
+	}
+
+	bool bDryRun = false;
+	if (Params->HasField(TEXT("dry_run")) && !Params->TryGetBoolField(TEXT("dry_run"), bDryRun))
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("dry_run must be a boolean"));
+	}
+
+	bool bCascadeExecChain = false;
+	if (Params->HasField(TEXT("cascade_exec_chain")))
+	{
+		const TSharedPtr<FJsonValue> CascadeValue = Params->TryGetField(TEXT("cascade_exec_chain"));
+		if (!CascadeValue.IsValid() || CascadeValue->Type != EJson::Boolean
+			|| !Params->TryGetBoolField(TEXT("cascade_exec_chain"), bCascadeExecChain))
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField, TEXT("cascade_exec_chain must be a boolean"));
+		}
+	}
+	if (bCascadeExecChain && bHasKeepIds)
+	{
+		return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+			TEXT("cascade_exec_chain requires node_ids; a keep set removes every other node already"));
+	}
+
+	FCortexCommandResult LoadError;
+	if (!ValidateWritableGraphNodeBlueprintAssetPath(AssetPath, LoadError))
+	{
+		return LoadError;
+	}
+
+	UBlueprint* Blueprint = LoadBlueprint(AssetPath, LoadError);
+	if (Blueprint == nullptr)
+	{
+		return LoadError;
+	}
+
+	FString GraphName;
+	Params->TryGetStringField(TEXT("graph_name"), GraphName);
+
+	UEdGraph* Graph = nullptr;
+	if (!ResolveMutableNodeGraph(Blueprint, GraphName, Graph, LoadError))
+	{
+		return LoadError;
+	}
+
+	FString SubgraphPath;
+	Params->TryGetStringField(TEXT("subgraph_path"), SubgraphPath);
+	if (!SubgraphPath.IsEmpty())
+	{
+		Graph = ResolveSubgraph(Graph, SubgraphPath, LoadError);
+		if (Graph == nullptr)
+		{
+			return LoadError;
+		}
+	}
+
+	// A node is addressed by its node_id (object name) or by its node_guid. Every identifier must resolve
+	// before anything is removed, so a typo can never turn a keep set into a larger removal.
+	TSet<const UEdGraphNode*> Selected;
+	TArray<FString> Missing;
+	for (const FString& Id : RequestedIds)
+	{
+		FGuid IdGuid;
+		const bool bIsGuid = FGuid::Parse(Id, IdGuid);
+		const UEdGraphNode* Match = nullptr;
+		for (const UEdGraphNode* Node : Graph->Nodes)
+		{
+			if (Node && (Node->GetName() == Id || (bIsGuid && Node->NodeGuid == IdGuid)))
+			{
+				Match = Node;
+				break;
+			}
+		}
+		if (Match == nullptr)
+		{
+			Missing.Add(Id);
+			continue;
+		}
+		Selected.Add(Match);
+	}
+	if (Missing.Num() > 0)
+	{
+		return FCortexCommandRouter::Error(
+			CortexErrorCodes::NodeNotFound,
+			FString::Printf(TEXT("Node(s) not found in the resolved graph: %s"), *FString::Join(Missing, TEXT(", "))));
+	}
+
+	bool bHasKeptResultNode = false;
+	for (const UEdGraphNode* Node : Graph->Nodes)
+	{
+		if (Node != nullptr && Node->IsA<UK2Node_FunctionResult>() && Selected.Contains(Node) != bHasNodeIds)
+		{
+			bHasKeptResultNode = true;
+			break;
+		}
+	}
+
+	TArray<UEdGraphNode*> ToRemove;
+	TArray<TSharedPtr<FJsonValue>> KeptJson;
+	for (UEdGraphNode* Node : Graph->Nodes)
+	{
+		if (Node == nullptr || Selected.Contains(Node) != bHasNodeIds)
+		{
+			continue;
+		}
+		// Terminators own the graph's signature; extra function result nodes may be removed when at least
+		// one remains, and nodes the editor itself refuses to delete are never removed.
+		FString KeptReason;
+		if (Node->IsA<UK2Node_FunctionEntry>())
+		{
+			KeptReason = TEXT("function entry node");
+		}
+		else if (Node->IsA<UK2Node_FunctionResult>())
+		{
+			if (!bHasKeptResultNode)
+			{
+				bHasKeptResultNode = true;
+				KeptReason = TEXT("last function result node");
+			}
+			else if (!Node->CanUserDeleteNode())
+			{
+				KeptReason = TEXT("node cannot be deleted");
+			}
+		}
+		else if (!Node->CanUserDeleteNode())
+		{
+			KeptReason = TEXT("node cannot be deleted");
+		}
+		if (!KeptReason.IsEmpty())
+		{
+			TSharedPtr<FJsonObject> Kept = MakeShared<FJsonObject>();
+			Kept->SetStringField(TEXT("node_id"), Node->GetName());
+			Kept->SetStringField(TEXT("node_guid"), Node->NodeGuid.ToString());
+			Kept->SetStringField(TEXT("reason"), KeptReason);
+			KeptJson.Add(MakeShared<FJsonValueObject>(Kept));
+			continue;
+		}
+		ToRemove.Add(Node);
+	}
+
+	TArray<TSharedPtr<FJsonValue>> CascadeNodeJson;
+	if (bCascadeExecChain && ToRemove.Num() > 0)
+	{
+		// Terminators and nodes the editor refuses to delete are boundaries: the cascade never removes them and stops
+		// when it reaches one.
+		TSet<UEdGraphNode*> BlockedNodes;
+		for (UEdGraphNode* Node : Graph->Nodes)
+		{
+			if (Node != nullptr
+				&& (Node->IsA<UK2Node_FunctionEntry>() || Node->IsA<UK2Node_FunctionResult>() || !Node->CanUserDeleteNode()))
+			{
+				BlockedNodes.Add(Node);
+			}
+		}
+		const TSet<UEdGraphNode*> Explicit(ToRemove);
+		TSet<UEdGraphNode*> Expanded(ToRemove);
+		FCortexGraphExecCascade::GatherOwnedChain(ToRemove, Expanded, BlockedNodes);
+
+		TArray<UEdGraphNode*> Rebuilt;
+		for (UEdGraphNode* Node : Graph->Nodes)
+		{
+			if (Node != nullptr && Expanded.Contains(Node))
+			{
+				Rebuilt.Add(Node);
+			}
+		}
+		for (UEdGraphNode* Node : Rebuilt)
+		{
+			if (!Explicit.Contains(Node))
+			{
+				CascadeNodeJson.Add(MakeShared<FJsonValueString>(Node->GetName()));
+			}
+		}
+		ToRemove = MoveTemp(Rebuilt);
+	}
+
+	TArray<TSharedPtr<FJsonValue>> RemovedJson;
+	int32 DisconnectedPins = 0;
+	for (const UEdGraphNode* Node : ToRemove)
+	{
+		RemovedJson.Add(MakeShared<FJsonValueString>(Node->GetName()));
+		for (const UEdGraphPin* Pin : Node->Pins)
+		{
+			if (Pin != nullptr && Pin->LinkedTo.Num() > 0)
+			{
+				++DisconnectedPins;
+			}
+		}
+	}
+	const int32 RetainedCount = Graph->Nodes.Num() - ToRemove.Num();
+	// Informational pre-flight, computed before the removal while every call site still exists; never blocks it.
+	const TArray<TSharedPtr<FJsonValue>> OverrideEventsJson = FCortexGraphOverrideEvents::Describe(Blueprint, ToRemove);
+
+	if (!bDryRun && ToRemove.Num() > 0)
+	{
+		FScopedTransaction Transaction(FText::FromString(
+			FString::Printf(TEXT("Cortex:Remove %d nodes"), ToRemove.Num())));
+		Graph->Modify();
+		for (UEdGraphNode* Node : ToRemove)
+		{
+			FBlueprintEditorUtils::RemoveNode(Blueprint, Node, /*bDontRecompile=*/true);
+		}
+		Graph->NotifyGraphChanged();
+		FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+		UE_LOG(LogCortexGraph, Log, TEXT("Removed %d nodes from graph %s (%d pins disconnected)"),
+			ToRemove.Num(), *Graph->GetName(), DisconnectedPins);
+	}
+
+	TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+	Data->SetStringField(TEXT("asset_path"), AssetPath);
+	Data->SetStringField(TEXT("graph_name"), Graph->GetName());
+	Data->SetStringField(TEXT("mode"), bHasNodeIds ? TEXT("node_ids") : TEXT("keep_node_ids"));
+	Data->SetBoolField(TEXT("dry_run"), bDryRun);
+	Data->SetArrayField(TEXT("removed_node_ids"), RemovedJson);
+	Data->SetNumberField(TEXT("removed_count"), ToRemove.Num());
+	Data->SetArrayField(TEXT("kept"), KeptJson);
+	Data->SetNumberField(TEXT("remaining_node_count"), RetainedCount);
+	Data->SetNumberField(TEXT("disconnected_pins"), DisconnectedPins);
+	Data->SetBoolField(TEXT("cascade_exec_chain"), bCascadeExecChain);
+	Data->SetArrayField(TEXT("cascade_node_ids"), CascadeNodeJson);
+	Data->SetArrayField(TEXT("override_events"), OverrideEventsJson);
 	return FCortexCommandRouter::Success(Data);
 }
 
@@ -2013,6 +2779,84 @@ FCortexCommandResult FCortexGraphNodeOps::SetPinValue(const TSharedPtr<FJsonObje
 			FingerprintBefore);
 	}
 
+	// The engine schema owns pin-default validity: resolve the candidate exactly as it would be
+	// written, let the schema refuse it, and only then touch the pin. A refusal changes nothing.
+	FString NewDefaultValue;
+	UObject* NewDefaultObject = nullptr;
+	FText NewDefaultText;
+
+	const FName PinCategory = Pin->PinType.PinCategory;
+	const bool bNullReference = Value.IsEmpty()
+		|| Value.Equals(TEXT("None"), ESearchCase::IgnoreCase);
+
+	if (PinCategory == UEdGraphSchema_K2::PC_Text)
+	{
+		NewDefaultText = FText::FromString(Value);
+	}
+	else if (PinCategory == UEdGraphSchema_K2::PC_Class || PinCategory == UEdGraphSchema_K2::PC_SoftClass)
+	{
+		UClass* ResolvedClass = nullptr;
+		if (!bNullReference)
+		{
+			FCortexCommandResult ResolveError;
+			if (!FCortexGraphSymbolResolver::ResolveClass(Value, ResolvedClass, ResolveError) || ResolvedClass == nullptr)
+			{
+				const FString Reason = ResolveError.ErrorMessage.IsEmpty()
+					? FString::Printf(TEXT("'%s' did not resolve"), *Value)
+					: ResolveError.ErrorMessage;
+				return FCortexCommandRouter::Error(
+					CortexErrorCodes::InvalidValue,
+					FString::Printf(TEXT("Pin '%s' needs a resolvable class: %s"), *PinName, *Reason));
+			}
+		}
+
+		if (PinCategory == UEdGraphSchema_K2::PC_SoftClass)
+		{
+			// Soft references stay soft: the path lives in DefaultValue, never in DefaultObject.
+			NewDefaultValue = ResolvedClass != nullptr ? ResolvedClass->GetPathName() : FString();
+		}
+		else
+		{
+			NewDefaultObject = ResolvedClass;
+		}
+	}
+	else if (PinCategory == UEdGraphSchema_K2::PC_Object
+		|| PinCategory == UEdGraphSchema_K2::PC_Interface
+		|| PinCategory == UEdGraphSchema_K2::PC_SoftObject)
+	{
+		UObject* ResolvedObject = ResolvePinReferenceObject(Value);
+		if (ResolvedObject == nullptr && !bNullReference)
+		{
+			return FCortexCommandRouter::Error(
+				CortexErrorCodes::InvalidValue,
+				FString::Printf(TEXT("Pin '%s' needs a resolvable object path, but '%s' did not resolve"), *PinName, *Value));
+		}
+
+		if (PinCategory == UEdGraphSchema_K2::PC_SoftObject)
+		{
+			// Soft references stay soft: the path lives in DefaultValue, never in DefaultObject.
+			NewDefaultValue = ResolvedObject != nullptr ? ResolvedObject->GetPathName() : FString();
+		}
+		else
+		{
+			NewDefaultObject = ResolvedObject;
+		}
+	}
+	else
+	{
+		NewDefaultValue = Value;
+	}
+
+	if (const UEdGraphSchema* Schema = Graph->GetSchema())
+	{
+		const FString ValidationMessage =
+			Schema->IsPinDefaultValid(Pin, NewDefaultValue, NewDefaultObject, NewDefaultText);
+		if (!ValidationMessage.IsEmpty())
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, ValidationMessage);
+		}
+	}
+
 	FScopedTransaction Transaction(FText::FromString(
 		FString::Printf(TEXT("Cortex: Set pin value %s.%s"), *NodeId, *PinName)
 	));
@@ -2020,33 +2864,11 @@ FCortexCommandResult FCortexGraphNodeOps::SetPinValue(const TSharedPtr<FJsonObje
 	Graph->Modify();
 	Node->Modify();
 
-	// Set the default value
-	// For class/object pins, try to resolve and set DefaultObject
-	if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Text)
+	Pin->DefaultValue = NewDefaultValue;
+	Pin->DefaultObject = NewDefaultObject;
+	if (PinCategory == UEdGraphSchema_K2::PC_Text)
 	{
-		Pin->DefaultTextValue = FText::FromString(Value);
-		Pin->DefaultValue.Empty();
-		Pin->DefaultObject = nullptr;
-	}
-	else if (Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Class ||
-		Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_SoftClass)
-	{
-		// Try to load the class from the value string
-		UClass* ClassObject = LoadClass<UObject>(nullptr, *Value);
-		if (ClassObject)
-		{
-			Pin->DefaultObject = ClassObject;
-			Pin->DefaultValue = TEXT("");  // Clear string value when using object reference
-		}
-		else
-		{
-			// Fallback to string value if class can't be loaded
-			Pin->DefaultValue = Value;
-		}
-	}
-	else
-	{
-		Pin->DefaultValue = Value;
+		Pin->DefaultTextValue = NewDefaultText;
 	}
 
 	Graph->NotifyGraphChanged();
@@ -2061,6 +2883,29 @@ FCortexCommandResult FCortexGraphNodeOps::SetPinValue(const TSharedPtr<FJsonObje
 	UE_LOG(LogCortexGraph, Log, TEXT("Set pin value %s.%s = %s"), *NodeId, *PinName, *Value);
 
 	return FCortexCommandRouter::Success(Data);
+}
+
+namespace
+{
+	/**
+	 * A caller that supplied a plain literal asked for no localization identity. If the engine assigns
+	 * namespace/key when the package is saved, the readback still verifies; a caller-supplied pair stays strict.
+	 */
+	TSharedPtr<FJsonObject> RelaxUnspecifiedTextIdentity(
+		const TSharedPtr<FJsonObject>& Expected, const TSharedPtr<FJsonObject>& Actual)
+	{
+		if (Expected.IsValid() && Actual.IsValid()
+			&& !Expected->HasField(TEXT("namespace")) && Actual->HasField(TEXT("namespace"))
+			&& Actual->HasField(TEXT("key")))
+		{
+			TSharedPtr<FJsonObject> Relaxed = MakeShared<FJsonObject>();
+			Relaxed->Values = Expected->Values;
+			Relaxed->SetStringField(TEXT("namespace"), Actual->GetStringField(TEXT("namespace")));
+			Relaxed->SetStringField(TEXT("key"), Actual->GetStringField(TEXT("key")));
+			return Relaxed;
+		}
+		return Expected;
+	}
 }
 
 TSharedPtr<FJsonObject> FCortexGraphNodeOps::BuildPinLocator(
@@ -2130,6 +2975,16 @@ FCortexCommandResult FCortexGraphNodeOps::ApplyTextPinValue(
 		return FCortexCommandRouter::Error(ErrorCode, ErrorMessage);
 	}
 
+	// The engine schema owns the FText default representation; a refusal leaves the pin untouched.
+	if (const UEdGraphSchema* Schema = Graph->GetSchema())
+	{
+		const FString ValidationMessage = Schema->IsPinDefaultValid(Pin, FString(), nullptr, NewText);
+		if (!ValidationMessage.IsEmpty())
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidValue, ValidationMessage);
+		}
+	}
+
 	FScopedTransaction Transaction(FText::FromString(
 		FString::Printf(TEXT("Cortex: Set text pin value %s.%s"), *NodeId, *PinName)));
 
@@ -2145,7 +3000,7 @@ FCortexCommandResult FCortexGraphNodeOps::ApplyTextPinValue(
 	const TSharedPtr<FJsonObject> VerifiedText = FCortexSerializer::TextToJson(Pin->DefaultTextValue);
 	TArray<FString> CompareErrors;
 	const bool bVerifiedInMemory = FCortexSerializer::TextDescriptorsEqual(
-		MakeShared<FJsonValueObject>(AppliedText),
+		MakeShared<FJsonValueObject>(RelaxUnspecifiedTextIdentity(AppliedText, VerifiedText)),
 		MakeShared<FJsonValueObject>(VerifiedText),
 		CompareErrors);
 	if (!bVerifiedInMemory)
@@ -2163,11 +3018,12 @@ FCortexCommandResult FCortexGraphNodeOps::ApplyTextPinValue(
 		FPackageName::GetAssetPackageExtension());
 	FSavePackageArgs SaveArgs;
 	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	SaveArgs.SaveFlags = SAVE_NoError;
 	const bool bSaved = UPackage::SavePackage(Package, Blueprint, *PackageFilename, SaveArgs);
 	if (!bSaved)
 	{
 		return FCortexCommandRouter::Error(
-			CortexErrorCodes::VerificationFailed,
+			CortexErrorCodes::SaveFailed,
 			FString::Printf(TEXT("Failed to save Blueprint package %s after text pin mutation"), *Package->GetName()));
 	}
 
@@ -2229,7 +3085,7 @@ FCortexCommandResult FCortexGraphNodeOps::ApplyTextPinValue(
 	const TSharedPtr<FJsonObject> ReloadedText = FCortexSerializer::TextToJson(ReloadedPin->DefaultTextValue);
 	CompareErrors.Reset();
 	const bool bVerifiedReloaded = FCortexSerializer::TextDescriptorsEqual(
-		MakeShared<FJsonValueObject>(AppliedText),
+		MakeShared<FJsonValueObject>(RelaxUnspecifiedTextIdentity(AppliedText, ReloadedText)),
 		MakeShared<FJsonValueObject>(ReloadedText),
 		CompareErrors);
 	if (!bVerifiedReloaded)
@@ -2293,6 +3149,32 @@ FCortexCommandResult FCortexGraphNodeOps::AutoLayout(const TSharedPtr<FJsonObjec
 	ECortexLayoutMode Mode = (ModeStr == TEXT("incremental"))
 		? ECortexLayoutMode::Incremental : ECortexLayoutMode::Full;
 
+	TArray<FString> RequestedNodeIds;
+	if (Params->HasField(TEXT("node_ids")))
+	{
+		if (Mode != ECortexLayoutMode::Incremental)
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+				TEXT("node_ids is only valid with mode=incremental"));
+		}
+		const TArray<TSharedPtr<FJsonValue>>* NodeIdValues = nullptr;
+		if (!Params->TryGetArrayField(TEXT("node_ids"), NodeIdValues) || !NodeIdValues || NodeIdValues->Num() == 0)
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+				TEXT("node_ids must be a non-empty array of node ids or node_guids"));
+		}
+		for (const TSharedPtr<FJsonValue>& Value : *NodeIdValues)
+		{
+			FString NodeId;
+			if (!Value.IsValid() || !Value->TryGetString(NodeId) || NodeId.IsEmpty())
+			{
+				return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+					TEXT("node_ids entries must be non-empty strings"));
+			}
+			RequestedNodeIds.AddUnique(NodeId);
+		}
+	}
+
 	FString GraphFilter;
 	Params->TryGetStringField(TEXT("graph_name"), GraphFilter);
 
@@ -2353,6 +3235,40 @@ FCortexCommandResult FCortexGraphNodeOps::AutoLayout(const TSharedPtr<FJsonObjec
 		}
 	}
 
+	TSet<UEdGraphNode*> TargetNodes;
+	for (const FString& RequestedNodeId : RequestedNodeIds)
+	{
+		FGuid RequestedGuid;
+		const bool bGuid = FGuid::Parse(RequestedNodeId, RequestedGuid);
+		TArray<UEdGraphNode*> Matches;
+		for (UEdGraph* Graph : Graphs)
+		{
+			for (UEdGraphNode* Node : Graph->Nodes)
+			{
+				if (Node && (Node->GetName() == RequestedNodeId || (bGuid && Node->NodeGuid == RequestedGuid)))
+				{
+					Matches.AddUnique(Node);
+				}
+			}
+		}
+		if (Matches.Num() == 0)
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::NodeNotFound,
+				FString::Printf(TEXT("node_ids target not found in the selected graph(s): %s"), *RequestedNodeId));
+		}
+		if (Matches.Num() > 1)
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidField,
+				FString::Printf(TEXT("node_ids target '%s' is ambiguous across the selected graphs; address it by node_guid"), *RequestedNodeId));
+		}
+		if (Matches[0]->GetClass()->GetName().Contains(TEXT("Comment")))
+		{
+			return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
+				FString::Printf(TEXT("node_ids target '%s' is a comment node; comments are not laid out"), *RequestedNodeId));
+		}
+		TargetNodes.Add(Matches[0]);
+	}
+
 	int32 TotalNodesProcessed = 0;
 	int32 ChangedNodeCount = 0;
 
@@ -2396,16 +3312,14 @@ FCortexCommandResult FCortexGraphNodeOps::AutoLayout(const TSharedPtr<FJsonObjec
 
 			LN.bIsEntryPoint = (!bHasExecInput && bHasExecOutput);
 			LN.bIsExecNode = (bHasExecInput || bHasExecOutput);
-			const TSharedPtr<SGraphNode> Widget = FNodeFactory::CreateNodeWidget(Node);
-			if (!Widget.IsValid())
+			FIntPoint BodyEstimate(1, 1);
+			if (!FCortexGraphNodeOps::EstimateNodeBodySize(Node, BodyEstimate))
 			{
 				return FCortexCommandRouter::Error(CortexErrorCodes::InvalidOperation,
 					FString::Printf(TEXT("Cannot measure graph node: %s"), *Node->GetName()));
 			}
-			Widget->SlatePrepass(1.0f);
-			const FVector2D BodySize = Widget->GetDesiredSize();
-			LN.Width = FMath::Max(1, FMath::CeilToInt(BodySize.X));
-			LN.Height = FMath::Max(1, FMath::CeilToInt(BodySize.Y));
+			LN.Width = BodyEstimate.X;
+			LN.Height = BodyEstimate.Y;
 
 			for (UEdGraphPin* Pin : Node->Pins)
 			{
@@ -2438,8 +3352,131 @@ FCortexCommandResult FCortexGraphNodeOps::AutoLayout(const TSharedPtr<FJsonObjec
 			}
 		}
 
+		TMap<FString, FIntPoint> PreferredPositions;
+		Config.MovableNodeIds.Reset();
+		if (Mode == ECortexLayoutMode::Incremental)
+		{
+			TSet<UEdGraphNode*> MovableNodes;
+			if (RequestedNodeIds.Num() > 0)
+			{
+				for (UEdGraphNode* Node : TargetNodes)
+				{
+					if (Node && Node->GetGraph() == Graph)
+					{
+						MovableNodes.Add(Node);
+					}
+				}
+				if (MovableNodes.Num() == 0)
+				{
+					continue;
+				}
+			}
+			else
+			{
+				for (UEdGraphNode* Node : Graph->Nodes)
+				{
+					if (Node && !Node->GetClass()->GetName().Contains(TEXT("Comment"))
+						&& Node->NodePosX == 0 && Node->NodePosY == 0)
+					{
+						MovableNodes.Add(Node);
+					}
+				}
+			}
+
+			TMap<FString, const FCortexLayoutNode*> LayoutNodeById;
+			for (const FCortexLayoutNode& LayoutNode : LayoutNodes)
+			{
+				LayoutNodeById.Add(LayoutNode.Id, &LayoutNode);
+			}
+			auto IsEstablished = [&MovableNodes](UEdGraphNode* Node)
+			{
+				return Node && !MovableNodes.Contains(Node) && !Node->GetClass()->GetName().Contains(TEXT("Comment"));
+			};
+			auto BodySize = [&LayoutNodeById](UEdGraphNode* Node)
+			{
+				const FCortexLayoutNode* const* Found = LayoutNodeById.Find(Node->GetName());
+				return Found ? FIntPoint((*Found)->Width, (*Found)->Height) : FIntPoint(200, 100);
+			};
+			auto PinRowOffset = [](UEdGraphNode* Consumer, UEdGraphPin* ConsumedPin)
+			{
+				int32 VisibleIndex = 0;
+				for (UEdGraphPin* Pin : Consumer->Pins)
+				{
+					if (!Pin || Pin->Direction != EGPD_Input || Pin->bHidden) continue;
+					if (Pin == ConsumedPin) return 32 + VisibleIndex * 24;
+					++VisibleIndex;
+				}
+				return 32;
+			};
+
+			for (UEdGraphNode* Node : MovableNodes)
+			{
+				const FCortexLayoutNode* const* LayoutNode = LayoutNodeById.Find(Node->GetName());
+				if (!LayoutNode) continue;
+				FIntPoint Preferred = FIntPoint::ZeroValue;
+				bool bFound = false;
+
+				// Established exec predecessor: place on its row, after its body.
+				for (UEdGraphPin* Pin : Node->Pins)
+				{
+					if (bFound || !Pin || Pin->Direction != EGPD_Input || Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec) continue;
+					for (UEdGraphPin* LinkedPin : Pin->LinkedTo)
+					{
+						UEdGraphNode* Producer = LinkedPin ? LinkedPin->GetOwningNode() : nullptr;
+						if (IsEstablished(Producer))
+						{
+							Preferred = FIntPoint(
+								Producer->NodePosX + BodySize(Producer).X + Config.HorizontalSpacing,
+								Producer->NodePosY);
+							bFound = true;
+							break;
+						}
+					}
+				}
+				// Any established input producer: same right-of-producer placement.
+				for (UEdGraphPin* Pin : Node->Pins)
+				{
+					if (bFound || !Pin || Pin->Direction != EGPD_Input) continue;
+					for (UEdGraphPin* LinkedPin : Pin->LinkedTo)
+					{
+						UEdGraphNode* Producer = LinkedPin ? LinkedPin->GetOwningNode() : nullptr;
+						if (IsEstablished(Producer))
+						{
+							Preferred = FIntPoint(
+								Producer->NodePosX + BodySize(Producer).X + Config.HorizontalSpacing,
+								Producer->NodePosY);
+							bFound = true;
+							break;
+						}
+					}
+				}
+				// Established consumer: place left of it, offset toward the consumed input pin.
+				for (UEdGraphPin* Pin : Node->Pins)
+				{
+					if (bFound || !Pin || Pin->Direction != EGPD_Output) continue;
+					for (UEdGraphPin* LinkedPin : Pin->LinkedTo)
+					{
+						UEdGraphNode* Consumer = LinkedPin ? LinkedPin->GetOwningNode() : nullptr;
+						if (IsEstablished(Consumer))
+						{
+							Preferred = FIntPoint(
+								Consumer->NodePosX - (*LayoutNode)->Width - Config.HorizontalSpacing,
+								Consumer->NodePosY + PinRowOffset(Consumer, LinkedPin));
+							bFound = true;
+							break;
+						}
+					}
+				}
+				if (bFound)
+				{
+					PreferredPositions.Add(Node->GetName(), Preferred);
+				}
+				Config.MovableNodeIds.Add(Node->GetName());
+			}
+		}
+
 		FCortexLayoutResult LayoutResult = FCortexGraphLayoutOps::CalculateLayout(
-			LayoutNodes, Config, ExistingPositions);
+			LayoutNodes, Config, ExistingPositions, PreferredPositions);
 
 		bool bGraphChanged = false;
 		for (const auto& Pair : LayoutResult.Positions)

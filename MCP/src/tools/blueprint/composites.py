@@ -5,7 +5,14 @@ import logging
 from typing import Any
 from cortex_mcp.verification import VERIFICATION_TIMEOUT
 from cortex_mcp.verification.blueprint import verify_blueprint
-from cortex_mcp.tcp_client import UEConnection
+from cortex_mcp.tcp_client import UECommandError, UEConnection
+from cortex_mcp.tool_output import (
+    CONNECTION_ERROR_CODE,
+    batch_step_warnings,
+    canonical_failure,
+    failed_step_code,
+    undo_contract,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +73,11 @@ def _contains_ref_syntax(value):
     return False
 
 
+# Function-spec fields the old spec documented but blueprint.add_function never read; the declared command
+# contract now refuses them, so the composite refuses them up front instead of sending them.
+_UNSUPPORTED_FUNCTION_FIELDS = ("is_pure", "access")
+
+
 def _validate_spec(
     name: str,
     path: str,
@@ -81,7 +93,7 @@ def _validate_spec(
     if not path:
         raise ValueError("Missing required field: path")
     if bp_type == "Widget":
-        raise ValueError("type 'Widget' is not supported here. Use create_widget_screen instead.")
+        raise ValueError("type 'Widget' is not supported here. Use widget_compose instead.")
     if bp_type not in _VALID_BP_TYPES:
         raise ValueError(f"type must be one of {sorted(_VALID_BP_TYPES)}")
 
@@ -99,6 +111,13 @@ def _validate_spec(
     func_names = [f.get("name", "") for f in functions]
     if len(func_names) != len(set(func_names)):
         raise ValueError("Duplicate function names in spec")
+    for func in functions:
+        refused = [field for field in _UNSUPPORTED_FUNCTION_FIELDS if field in func]
+        if refused:
+            raise ValueError(
+                f"Function '{func.get('name', '')}' sets {', '.join(refused)}: blueprint.add_function does not "
+                "accept these fields, so a function spec takes only name"
+            )
 
     # Node validation
     node_names = []
@@ -205,10 +224,6 @@ def _build_batch_commands(
             "asset_path": asset_path_ref,
             "name": func["name"],
         }
-        if "is_pure" in func:
-            func_params["is_pure"] = func["is_pure"]
-        if "access" in func:
-            func_params["access"] = func["access"]
         commands.append({"command": "blueprint.add_function", "params": func_params})
 
     # Build node_name -> step_index map dynamically to stay correct if
@@ -300,6 +315,17 @@ def _build_batch_commands(
             "params": connect_params,
         })
 
+    # Layout is part of the compose transaction: a separate call would be a second undo entry.
+    # It is last so a layout-only failure cannot fail any later compose step.
+    if nodes:
+        commands.append({
+            "command": "graph.auto_layout",
+            "params": {
+                "asset_path": asset_path_ref,
+                "graph_name": graph_name,
+            },
+        })
+
     return commands
 
 
@@ -338,16 +364,15 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
         and wires connections. The generated steps run as one stop-on-error batch, and a partial
         asset is deleted when a step fails; this is recovery, not an atomic transaction.
 
-        Use this instead of calling create_blueprint + add_blueprint_variable + graph_add_node
-        individually when building a Blueprint from scratch. Creating a Blueprint is the only
-        mode this helper supports: updating an existing Blueprint runs through one reviewed
-        graph.apply_patch envelope (see blueprint_compose mode='update' with a `patch`).
-
+        Use this instead of chaining blueprint_cmd calls when building a Blueprint from
+        scratch. Creating a Blueprint is the only mode this helper supports: updating an
+        existing Blueprint runs through one reviewed graph.apply_patch envelope (see
+        blueprint_compose mode='update' with a `patch`).
         Args:
             name: Blueprint name (e.g., "BP_HealthSystem")
             path: Directory path (e.g., "/Game/Blueprints/")
             type: Blueprint base type: Actor, Component, Interface, FunctionLibrary
-                  (for Widget Blueprints use create_widget_screen instead)
+                  (for Widget Blueprints use widget_compose instead)
             parent_class: Optional C++ parent class path (e.g., "/Script/Engine.Character").
                           When set, overrides the base type selection.
             variables: Array of variable specs with:
@@ -358,8 +383,10 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
                 - category: Optional category name
             functions: Array of function specs with:
                 - name: Function name
-                - is_pure: Optional bool
-                - access: Optional access level
+                (a function spec takes only name; is_pure and access are refused)
+                A name that overridable parent_class or an implemented interface declares is
+                refused here by blueprint.add_function; create the asset, then run
+                blueprint_cmd add_function_override to build the parent-signature function graph.
             graph_name: Target graph name (default: "EventGraph")
             nodes: Array of node specs with:
                 - name: Unique identifier for referencing in connections
@@ -410,10 +437,10 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
         Returns:
             JSON with asset_path, node_count, variable_count, function_count, timing.
             On failure: summary, asset_path, completed_steps, failed_step, total_steps.
-            Refusing mode='update' returns {"success": False, "error": <migration guidance>}.
+            Refusing mode='update' returns {"success": False, "_error": ..., "_message": ...}.
 
         Example:
-            create_blueprint_graph(
+            blueprint_compose(
                 name="BP_HealthActor", path="/Game/Blueprints/",
                 variables=[{"name": "Health", "type": "float", "default_value": "100.0", "is_exposed": True}],
                 nodes=[
@@ -430,15 +457,15 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
         # reach the removed path through an older call shape.
         if mode == "update":
             target = f" for '{asset_path}'" if asset_path else ""
-            return json.dumps({
-                "success": False,
-                "error": f"mode='update'{target} is no longer supported. {_UPDATE_ROUTE_GUIDANCE}",
-            }, indent=2)
+            return json.dumps(canonical_failure(
+                "INVALID_OPERATION",
+                f"mode='update'{target} is no longer supported. {_UPDATE_ROUTE_GUIDANCE}",
+            ), indent=2)
         if mode != "create":
-            return json.dumps({
-                "success": False,
-                "error": f"Unsupported mode '{mode}'. {_UPDATE_ROUTE_GUIDANCE}",
-            }, indent=2)
+            return json.dumps(canonical_failure(
+                "INVALID_FIELD",
+                f"Unsupported mode '{mode}'. {_UPDATE_ROUTE_GUIDANCE}",
+            ), indent=2)
 
         variables = variables or []
         functions = functions or []
@@ -447,22 +474,20 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
 
         # Guard: a new Blueprint has no composite subgraph to target yet.
         if subgraph_path:
-            return json.dumps({
-                "success": False,
-                "error": (
-                    "subgraph_path cannot be used when creating a Blueprint: the asset does not "
-                    "exist yet, so composite subgraphs cannot be pre-targeted. Create the "
-                    "Blueprint first, then send a graph.apply_patch envelope that targets the "
-                    "subgraph through target.graph_ref.subgraph_path."
-                ),
-            }, indent=2)
+            return json.dumps(canonical_failure(
+                "INVALID_OPERATION",
+                "subgraph_path cannot be used when creating a Blueprint: the asset does not "
+                "exist yet, so composite subgraphs cannot be pre-targeted. Create the "
+                "Blueprint first, then send a graph.apply_patch envelope that targets the "
+                "subgraph through target.graph_ref.subgraph_path.",
+            ), indent=2)
 
         # 1. Validate spec
         try:
             _validate_spec(name, path, bp_type=type, variables=variables,
                           functions=functions, nodes=nodes, connections=connections)
         except ValueError as e:
-            return json.dumps({"success": False, "error": f"Invalid spec: {e}"})
+            return json.dumps(canonical_failure("INVALID_FIELD", f"Invalid spec: {e}"))
 
         # 2. Build batch commands
         commands = _build_batch_commands(
@@ -473,16 +498,16 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
         total_steps = len(commands)
 
         # 3. Send batch with stop_on_error
+        label = f'Cortex: Compose Blueprint "{name}"'
         timeout = max(60, len(commands) * 2)
         try:
             batch_result = connection.send_command("batch", {
                 "stop_on_error": True,
+                "label": label,
                 "commands": commands,
             }, timeout=timeout)
-        except RuntimeError as e:
-            return json.dumps({"success": False, "error": str(e)})
         except (ConnectionError, TimeoutError, OSError) as e:
-            return json.dumps({"success": False, "error": f"Connection error: {e}"})
+            return json.dumps(canonical_failure(CONNECTION_ERROR_CODE, str(e)))
 
         batch_data = batch_result.get("data", {})
         results = batch_data.get("results", [])
@@ -502,6 +527,18 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
                 failed_step = entry
                 break
 
+        # A layout-only failure keeps the composed asset and graph: today's separate call was
+        # a warning, and the layout step is last in the batch.
+        auto_layout_failure = None
+        if (
+            failed_step is not None
+            and nodes
+            and failed_step.get("index") == total_steps - 1
+            and failed_step.get("command") == "graph.auto_layout"
+        ):
+            auto_layout_failure = failed_step
+            failed_step = None
+
         # 5. Handle failure
         if failed_step is not None:
             recovery_action = None
@@ -517,40 +554,38 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
                         "user_action_required": f"Manually delete partial asset at {asset_path}",
                     }
 
-            response = {
-                "success": False,
-                "summary": f"Step {failed_step['index']} of {total_steps} failed: "
-                           f"{failed_step.get('command', '?')} - "
-                           f"{failed_step.get('error_message', 'Unknown error')}",
-                "asset_path": asset_path,
-                "completed_steps": completed_count,
-                "failed_step": {
-                    "index": failed_step["index"],
-                    "command": failed_step.get("command", ""),
-                    "error": failed_step.get("error_message", ""),
+            summary = (
+                f"Step {failed_step['index']} of {total_steps} failed: "
+                f"{failed_step.get('command', '?')} - "
+                f"{failed_step.get('error_message', 'Unknown error')}"
+            )
+            response = canonical_failure(
+                failed_step_code(failed_step),
+                summary,
+                {
+                    "summary": summary,
+                    "asset_path": asset_path,
+                    "completed_steps": completed_count,
+                    "failed_step": {
+                        "index": failed_step["index"],
+                        "command": failed_step.get("command", ""),
+                        "error": failed_step.get("error_message", ""),
+                    },
+                    "total_steps": total_steps,
                 },
-                "total_steps": total_steps,
-            }
+            )
             if recovery_action:
                 response["recovery_action"] = recovery_action
             return json.dumps(response, indent=2)
 
-        # 6. Success — post-batch non-critical steps
-        warnings = []
-        if asset_path and nodes:
-            try:
-                auto_layout_params: dict[str, Any] = {
-                    "asset_path": asset_path,
-                    "graph_name": graph_name,
-                }
-                connection.send_command("graph.auto_layout", auto_layout_params)
-            except Exception as e:
-                logger.warning(f"auto_layout failed for {asset_path}: {e}", exc_info=True)
-                warnings.append({
-                    "step": "auto_layout",
-                    "error": str(e),
-                    "impact": "Node positions may need manual adjustment in editor",
-                })
+        # 6. Success — layout ran as the last batch step; report a layout-only failure as a warning.
+        warnings = batch_step_warnings(results)
+        if auto_layout_failure is not None:
+            warnings.append({
+                "step": "auto_layout",
+                "error": auto_layout_failure.get("error_message", "Unknown error"),
+                "impact": "Node positions may need manual adjustment in editor",
+            })
 
         if asset_path:
             try:
@@ -562,14 +597,17 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
                     connection.send_command("blueprint.save", {"asset_path": asset_path})
                 except Exception:
                     pass
-                return json.dumps({
-                    "success": False,
-                    "error": f"Blueprint compilation failed: {e}",
-                    "asset_path": asset_path,
-                    "suggestion": "Asset was created but has compile errors. "
-                                  "Open in Unreal Editor to diagnose graph issues, "
-                                  "then fix the spec and recreate.",
-                }, indent=2)
+                code = e.code if isinstance(e, UECommandError) and e.code else "INVALID_OPERATION"
+                return json.dumps(canonical_failure(
+                    code,
+                    f"Blueprint compilation failed: {e}",
+                    {
+                        "asset_path": asset_path,
+                        "suggestion": "Asset was created but has compile errors. "
+                                      "Open in Unreal Editor to diagnose graph issues, "
+                                      "then fix the spec and recreate.",
+                    },
+                ), indent=2)
 
             try:
                 connection.send_command("blueprint.save", {"asset_path": asset_path})
@@ -591,6 +629,15 @@ def register_blueprint_composite_tools(mcp, connection: UEConnection):
             "connection_count": connect_count,
             "pin_values_set": pin_count,
             "total_timing_ms": batch_data.get("total_timing_ms", 0),
+            "undo": undo_contract(
+                label,
+                asset_creation_covered=False,
+                note=(
+                    "One undo reverts this call's graph edits. The Blueprint asset itself is not "
+                    "removed by undo (asset creation is not transactional); assets already saved "
+                    "to disk are not rolled back."
+                ),
+            ),
         }
 
         try:

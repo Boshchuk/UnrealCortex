@@ -8,6 +8,7 @@
 #include "SocketSubsystem.h"
 #include "Sockets.h"
 #include "Containers/Ticker.h"
+#include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformProcess.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -95,6 +96,7 @@ bool FCortexTcpServer::Start(int32 StartPort, FCommandDispatcher InDispatcher)
 		if (Listener->IsActive())
 		{
 			bRunning = true;
+			AliveToken = MakeShared<bool>(true);
 			BoundPort = Port;
 			if (FSocket* ListenSocket = Listener->GetSocket())
 			{
@@ -154,7 +156,7 @@ bool FCortexTcpServer::Start(int32 StartPort, FCommandDispatcher InDispatcher)
 							bool bHasQueuedWork = bHasPendingSocket || !PendingDeferred.IsEmpty();
 							if (!bHasQueuedWork)
 							{
-								for (const TPair<FSocket*, FString>& Buffer : ReceiveBuffers)
+								for (const TPair<FSocket*, TArray<uint8>>& Buffer : ReceiveBuffers)
 								{
 									uint32 PendingDataSize = 0;
 									if (!Buffer.Value.IsEmpty()
@@ -175,15 +177,7 @@ bool FCortexTcpServer::Start(int32 StartPort, FCommandDispatcher InDispatcher)
 							}
 						}
 
-						{
-							FScopeLock Lock(&PendingSocketsCS);
-							for (FSocket* PendingSocket : PendingClientSockets)
-							{
-								ClientSockets.Add(PendingSocket);
-								ReceiveBuffers.Add(PendingSocket, FString());
-							}
-							PendingClientSockets.Empty();
-						}
+						PromotePendingSockets();
 
 						ProcessClientData();
 						CheckDeferredTimeouts();
@@ -192,6 +186,13 @@ bool FCortexTcpServer::Start(int32 StartPort, FCommandDispatcher InDispatcher)
 				}),
 				0.0f
 			);
+
+			// The debugger's nested loop pumps Slate but not the core ticker, so a request would
+			// otherwise sit unread for as long as a Blueprint breakpoint holds the game thread.
+			if (FSlateApplication::IsInitialized())
+			{
+				SlatePreTickHandle = FSlateApplication::Get().OnPreTick().AddRaw(this, &FCortexTcpServer::OnSlatePreTick);
+			}
 
 			UE_LOG(LogCortex, Log, TEXT("TCP server listening on 127.0.0.1:%d"), BoundPort);
 			return true;
@@ -213,6 +214,8 @@ void FCortexTcpServer::Stop()
 	}
 
 	bRunning = false;
+	// Invalidates every deferred callback this run handed out; handlers may still hold them.
+	AliveToken.Reset();
 	BoundPort = 0;
 
 	if (!PortFilePath.IsEmpty())
@@ -226,6 +229,14 @@ void FCortexTcpServer::Stop()
 	{
 		FTSTicker::GetCoreTicker().RemoveTicker(TickDelegateHandle);
 		TickDelegateHandle.Reset();
+	}
+	if (SlatePreTickHandle.IsValid())
+	{
+		if (FSlateApplication::IsInitialized())
+		{
+			FSlateApplication::Get().OnPreTick().Remove(SlatePreTickHandle);
+		}
+		SlatePreTickHandle.Reset();
 	}
 	// Join the accept thread before draining its cross-thread queue.
 	Listener.Reset();
@@ -255,9 +266,10 @@ void FCortexTcpServer::Stop()
 	ClientSockets.Empty();
 	PendingClientDisconnects.Empty();
 	ReceiveBuffers.Empty();
+	ClientInfos.Empty();
+	InFlightRequests.Empty();
 	PendingResponses.Empty();
 	PendingDeferred.Empty();
-	NextDeferredId = 1;
 	UE_LOG(LogCortex, Log, TEXT("TCP server stopped"));
 }
 
@@ -274,6 +286,63 @@ int32 FCortexTcpServer::GetBoundPort() const
 int32 FCortexTcpServer::GetClientCount() const
 {
 	return ClientSockets.Num();
+}
+
+bool CortexProjectPathsMatch(const FString& A, const FString& B)
+{
+	const auto Normalize = [](const FString& In)
+	{
+		FString Out = FPaths::ConvertRelativePathToFull(In);
+		FPaths::NormalizeFilename(Out);
+		FPaths::RemoveDuplicateSlashes(Out);
+		while (Out.EndsWith(TEXT("/")))
+		{
+			Out.LeftChopInline(1);
+		}
+		return Out;
+	};
+	return !A.IsEmpty() && !B.IsEmpty() && Normalize(A).Equals(Normalize(B), ESearchCase::IgnoreCase);
+}
+
+TArray<FCortexClientInfo> FCortexTcpServer::GetClientInfos() const
+{
+	TArray<FCortexClientInfo> Infos;
+	Infos.Reserve(ClientSockets.Num());
+	for (FSocket* Socket : ClientSockets)
+	{
+		const FCortexClientInfo* Info = ClientInfos.Find(Socket);
+		Infos.Add(Info != nullptr ? *Info : FCortexClientInfo());
+	}
+	return Infos;
+}
+
+FCortexCommandResult FCortexTcpServer::HandleClientHello(FSocket* InClientSocket, const TSharedPtr<FJsonObject>& Params)
+{
+	FCortexClientInfo Info;
+	if (Params.IsValid())
+	{
+		// Display-only strings: bound them so a misbehaving client cannot flood the editor UI.
+		constexpr int32 MaxFieldLength = 260;
+		const auto ReadField = [&Params](const TCHAR* Name, FString& Out)
+		{
+			if (Params->TryGetStringField(Name, Out))
+			{
+				Out.LeftInline(MaxFieldLength);
+			}
+		};
+		ReadField(TEXT("client"), Info.Client);
+		ReadField(TEXT("harness"), Info.Harness);
+		ReadField(TEXT("project_path"), Info.ProjectPath);
+		int32 Pid = 0;
+		if (Params->TryGetNumberField(TEXT("pid"), Pid))
+		{
+			Info.Pid = Pid;
+		}
+	}
+	UE_LOG(LogCortex, Log, TEXT("Client hello: %s (%s) pid=%d project_path=%s"),
+		*Info.Client, *Info.Harness, Info.Pid, *Info.ProjectPath);
+	ClientInfos.Add(InClientSocket, MoveTemp(Info));
+	return FCortexCommandRouter::Success(MakeShared<FJsonObject>());
 }
 
 bool FCortexTcpServer::IsRunning() const
@@ -303,6 +372,13 @@ bool FCortexTcpServer::HandleConnectionAccepted(FSocket* InClientSocket, const F
 
 void FCortexTcpServer::ProcessClientData()
 {
+	// A Blueprint breakpoint is holding the game thread: only the paused pass may touch the sockets.
+	if (GIntraFrameDebuggingGameThread)
+	{
+		ProcessClientDataWhilePaused();
+		return;
+	}
+
 	if (ClientSockets.Num() == 0)
 	{
 		return;
@@ -355,54 +431,64 @@ bool FCortexTcpServer::ProcessSingleClient(FSocket* InClientSocket)
 		return false;
 	}
 
-	FString* ExistingBuffer = ReceiveBuffers.Find(InClientSocket);
-	int32 NewlineIndex = INDEX_NONE;
-	const bool bHasBufferedCompleteLine =
-		ExistingBuffer != nullptr && ExistingBuffer->FindChar(TEXT('\n'), NewlineIndex);
-	uint32 PendingDataSize = 0;
-	if (!bHasBufferedCompleteLine
-		&& (!InClientSocket->HasPendingData(PendingDataSize) || PendingDataSize == 0))
+	TArray<uint8>& ClientBuffer = ReceiveBuffers.FindOrAdd(InClientSocket);
+	bool bPeerClosed = false;
+	if (ClientBuffer.Find(static_cast<uint8>('\n')) == INDEX_NONE)
 	{
-		return true;
-	}
-
-	FString& ClientBuffer = ReceiveBuffers.FindOrAdd(InClientSocket);
-	if (!bHasBufferedCompleteLine)
-	{
+		// Read until the socket would block, bounded per tick. Recv reports a closed or failed peer as
+		// false; HasPendingData cannot, because a gracefully closed socket is readable with 0 bytes.
 		int32 TotalBytesRead = 0;
-
-		// Loop until all pending data is read or 2MB limit is reached
-		do
+		while (TotalBytesRead < MaxMessageSize)
 		{
-			TArray<uint8> TempBuffer;
-			TempBuffer.SetNumUninitialized(ReceiveBufferSize);
+			const int32 PreviousNum = ClientBuffer.Num();
+			ClientBuffer.AddUninitialized(ReceiveBufferSize);
 			int32 BytesRead = 0;
-
-			if (!InClientSocket->Recv(TempBuffer.GetData(), ReceiveBufferSize - 1, BytesRead) || BytesRead <= 0)
+			const bool bReceived = InClientSocket->Recv(ClientBuffer.GetData() + PreviousNum, ReceiveBufferSize, BytesRead);
+			ClientBuffer.SetNum(PreviousNum + FMath::Max(BytesRead, 0), EAllowShrinking::No);
+			if (!bReceived)
+			{
+				UE_LOG(LogCortex, Log, TEXT("Client disconnected"));
+				bPeerClosed = true;
+				break;
+			}
+			if (BytesRead <= 0)
 			{
 				break;
 			}
-
-			FUTF8ToTCHAR Converter(reinterpret_cast<const ANSICHAR*>(TempBuffer.GetData()), BytesRead);
-			ClientBuffer.Append(Converter.Get(), Converter.Length());
 			TotalBytesRead += BytesRead;
-
-			if (TotalBytesRead >= MaxMessageSize)
-			{
-				UE_LOG(LogCortex, Warning, TEXT("Client message exceeds MaxMessageSize (%d bytes), truncating"), MaxMessageSize);
-				break;
-			}
-
-			PendingDataSize = 0;
-		} while (InClientSocket->HasPendingData(PendingDataSize) && PendingDataSize > 0);
+		}
 	}
+
+	const auto RejectOversizedRequest = [this, InClientSocket]()
+	{
+		UE_LOG(LogCortex, Log, TEXT("Client request exceeds MaxMessageSize (%d bytes); closing the connection"), MaxMessageSize);
+		const FCortexCommandResult LimitError = FCortexCommandRouter::Error(
+			CortexErrorCodes::LimitExceeded,
+			FString::Printf(TEXT("Request exceeds the %d-byte message limit"), MaxMessageSize));
+		SendResponse(InClientSocket, FCortexCommandRouter::ResultToJson(LimitError, 0.0));
+		return false;
+	};
+
+	// A dispatcher can pause on a breakpoint, and the paused pass may then add sockets to ReceiveBuffers,
+	// which relocates the array this client's bytes live in. Look the buffer up again after every dispatch.
+	const auto Buffer = [this, InClientSocket]() -> TArray<uint8>&
+	{
+		return ReceiveBuffers.FindOrAdd(InClientSocket);
+	};
 
 	// Process complete lines (delimited by \n)
-	NewlineIndex = INDEX_NONE;
-	while (ClientBuffer.FindChar(TEXT('\n'), NewlineIndex))
+	int32 NewlineIndex = INDEX_NONE;
+	while ((NewlineIndex = Buffer().Find(static_cast<uint8>('\n'))) != INDEX_NONE)
 	{
-		FString Line = ClientBuffer.Left(NewlineIndex);
-		ClientBuffer.RemoveAt(0, NewlineIndex + 1);
+		if (NewlineIndex > MaxMessageSize)
+		{
+			return RejectOversizedRequest();
+		}
+
+		// Decode whole lines only: a multi-byte UTF-8 character may span two reads.
+		const FUTF8ToTCHAR Converter(reinterpret_cast<const ANSICHAR*>(Buffer().GetData()), NewlineIndex);
+		FString Line(Converter.Length(), Converter.Get());
+		Buffer().RemoveAt(0, NewlineIndex + 1);
 
 		Line.TrimStartAndEndInline();
 		if (Line.IsEmpty())
@@ -487,13 +573,55 @@ bool FCortexTcpServer::ProcessSingleClient(FSocket* InClientSocket)
 		// Execute command with timing
 		const double StartTime = FPlatformTime::Seconds();
 		const int32 DeferredId = NextDeferredId++;
-		FCortexCommandResult Result = CommandDispatcher(
-			Command,
-			Params,
-			[this, DeferredId](FCortexCommandResult DeferredResult)
+		FCortexCommandResult Result;
+		bool bAnsweredWhilePaused = false;
+		if (GIntraFrameDebuggingGameThread && !IsCommandSafeWhilePaused(Command))
+		{
+			Result = MakePauseRefusal(Command, false);
+		}
+		else
+		{
+			// The paused pass also serves the socket whose own request is blocked (the shipped client reuses one
+			// connection for its follow-up resume), so this dispatch can be nested inside that request's dispatch:
+			// set the outer record aside and put it back, or its answered flag would be lost and the late result
+			// of the blocked request would become a second frame.
+			FInFlightRequest Outer;
+			const bool bHadOuter = InFlightRequests.RemoveAndCopyValue(InClientSocket, Outer);
+			FInFlightRequest& InFlight = InFlightRequests.Add(InClientSocket);
+			InFlight.RequestId = RequestId;
+			InFlight.Command = Command;
+
+			// client_hello is per-connection state, so it is handled here instead of by the router.
+			Result = Command == TEXT("client_hello")
+				? HandleClientHello(InClientSocket, Params)
+				: CommandDispatcher(
+					Command,
+					Params,
+					[this, WeakAliveToken = TWeakPtr<bool>(AliveToken), DeferredId](FCortexCommandResult DeferredResult)
+					{
+						// Handlers keep this callback in tickers, timers and PIE state that outlive Stop().
+						if (WeakAliveToken.IsValid())
+						{
+							SendDeferredResponse(DeferredId, DeferredResult);
+						}
+					});
+
+			FInFlightRequest Finished;
+			if (InFlightRequests.RemoveAndCopyValue(InClientSocket, Finished))
 			{
-				SendDeferredResponse(DeferredId, DeferredResult);
-			});
+				bAnsweredWhilePaused = Finished.bAnsweredWhilePaused;
+			}
+			if (bHadOuter)
+			{
+				InFlightRequests.Add(InClientSocket, MoveTemp(Outer));
+			}
+		}
+		if (bAnsweredWhilePaused)
+		{
+			// The paused pass already told the client this request failed; a second frame would desync it.
+			UE_LOG(LogCortex, Log, TEXT("Command '%s' returned after the Blueprint debugger paused it; dropping its result"), *Command);
+			continue;
+		}
 		const double EndTime = FPlatformTime::Seconds();
 		const double TimingMs = (EndTime - StartTime) * 1000.0;
 		const double TimingSeconds = EndTime - StartTime;
@@ -542,6 +670,7 @@ bool FCortexTcpServer::ProcessSingleClient(FSocket* InClientSocket)
 			FCortexPendingDeferred Pending;
 			Pending.ClientSocket = InClientSocket;
 			Pending.RequestId = RequestId;
+			Pending.Command = Command;
 			Pending.StartTime = StartTime;
 			Pending.TimeoutSeconds = Result.DeferredTimeoutSeconds > 0.0 ? Result.DeferredTimeoutSeconds : DefaultDeferredTimeoutSeconds;
 			PendingDeferred.Add(DeferredId, Pending);
@@ -584,7 +713,185 @@ bool FCortexTcpServer::ProcessSingleClient(FSocket* InClientSocket)
 		}
 	}
 
-	return true;
+	if (Buffer().Num() > MaxMessageSize)
+	{
+		return RejectOversizedRequest();
+	}
+
+	return !bPeerClosed;
+}
+
+void FCortexTcpServer::SetPauseLocationProvider(FPauseLocationProvider Provider)
+{
+	checkf(!PauseLocationProvider, TEXT("Pause location provider already bound - double-bind bug"));
+	PauseLocationProvider = MoveTemp(Provider);
+}
+
+void FCortexTcpServer::ClearPauseLocationProvider()
+{
+	PauseLocationProvider = nullptr;
+}
+
+void FCortexTcpServer::SetPausedCommandPredicate(FPausedCommandPredicate Predicate)
+{
+	PausedCommandPredicate = MoveTemp(Predicate);
+}
+
+bool FCortexTcpServer::IsCommandSafeWhilePaused(const FString& Command) const
+{
+	// client_hello is per-connection state owned by this server; every other command is the domains' call.
+	return Command == TEXT("client_hello") || (PausedCommandPredicate && PausedCommandPredicate(Command));
+}
+
+void FCortexTcpServer::OnSlatePreTick(float DeltaTime)
+{
+	(void)DeltaTime;
+	if (bRunning && GIntraFrameDebuggingGameThread)
+	{
+		ProcessClientDataWhilePaused();
+	}
+}
+
+void FCortexTcpServer::PromotePendingSockets()
+{
+	FScopeLock Lock(&PendingSocketsCS);
+	for (FSocket* PendingSocket : PendingClientSockets)
+	{
+		ClientSockets.Add(PendingSocket);
+		ReceiveBuffers.Add(PendingSocket);
+	}
+	PendingClientSockets.Empty();
+}
+
+FCortexCommandResult FCortexTcpServer::MakePauseRefusal(const FString& Command, bool bAlreadyDispatched) const
+{
+	const TSharedPtr<FJsonObject> Location = PauseLocationProvider ? PauseLocationProvider() : nullptr;
+	const auto LocationField = [&Location](const TCHAR* Name)
+	{
+		FString Value;
+		if (Location.IsValid())
+		{
+			Location->TryGetStringField(Name, Value);
+		}
+		return Value;
+	};
+
+	const FString BlueprintName = LocationField(TEXT("blueprint_name"));
+	const FString NodeTitle = LocationField(TEXT("node_title"));
+	const FString GraphName = LocationField(TEXT("graph_name"));
+	const FString Reason = LocationField(TEXT("reason"));
+
+	FString Where = Reason == TEXT("breakpoint") || Reason.IsEmpty()
+		? FString(TEXT("at a Blueprint breakpoint"))
+		: FString(TEXT("in the Blueprint debugger"));
+	if (!BlueprintName.IsEmpty())
+	{
+		Where += FString::Printf(TEXT(" in %s"), *BlueprintName);
+		if (!NodeTitle.IsEmpty())
+		{
+			Where += FString::Printf(TEXT(" at '%s'"), *NodeTitle);
+		}
+		if (!GraphName.IsEmpty())
+		{
+			Where += FString::Printf(TEXT(" (%s)"), *GraphName);
+		}
+	}
+
+	TSharedPtr<FJsonObject> Details = MakeShared<FJsonObject>();
+	Details->SetBoolField(TEXT("paused"), true);
+	Details->SetBoolField(TEXT("dispatched"), bAlreadyDispatched);
+	Details->SetStringField(TEXT("command"), Command);
+	for (const TCHAR* Name : { TEXT("reason"), TEXT("blueprint_path"), TEXT("blueprint_name"), TEXT("graph_name"),
+		TEXT("node_name"), TEXT("node_title"), TEXT("node_class"), TEXT("node_guid") })
+	{
+		const FString Value = LocationField(Name);
+		if (!Value.IsEmpty())
+		{
+			Details->SetStringField(Name, Value);
+		}
+	}
+
+	// A command already running is not cancelled: it finishes after the resume and only its reply is dropped,
+	// so telling the caller to retry it blindly would run its side effects twice.
+	const FString Message = bAlreadyDispatched
+		? FString::Printf(
+			TEXT("The editor's game thread is paused %s while '%s' was running. The command is not cancelled: it continues "
+				 "once the debugger resumes and its result is discarded, so check the editor state before retrying it. "
+				 "Call editor.resume_blueprint_debugger to resume (it disables enabled breakpoints first by default)."),
+			*Where,
+			*Command)
+		: FString::Printf(
+			TEXT("The editor's game thread is paused %s, so '%s' was not run. "
+				 "Call editor.resume_blueprint_debugger to resume (it disables enabled breakpoints first by default), then retry."),
+			*Where,
+			*Command);
+	return FCortexCommandRouter::Error(CortexErrorCodes::BlueprintBreakpointHit, Message, Details);
+}
+
+void FCortexTcpServer::AnswerRequestsBlockedByPause()
+{
+	for (TPair<FSocket*, FInFlightRequest>& Pair : InFlightRequests)
+	{
+		if (Pair.Value.bAnsweredWhilePaused)
+		{
+			continue;
+		}
+		Pair.Value.bAnsweredWhilePaused = true;
+		const FCortexCommandResult Refusal = MakePauseRefusal(Pair.Value.Command, true);
+		if (!SendResponse(Pair.Key, FCortexCommandRouter::ResultToJson(Refusal, 0.0, Pair.Value.RequestId)))
+		{
+			PendingClientDisconnects.Add(Pair.Key);
+		}
+	}
+
+	TArray<int32> DeferredIds;
+	PendingDeferred.GenerateKeyArray(DeferredIds);
+	for (const int32 DeferredId : DeferredIds)
+	{
+		const FCortexPendingDeferred* Pending = PendingDeferred.Find(DeferredId);
+		if (Pending == nullptr)
+		{
+			continue;
+		}
+		// Removes the entry, so a completion arriving after the resume is dropped by SendDeferredResponse.
+		SendDeferredResponse(DeferredId, MakePauseRefusal(Pending->Command, true));
+	}
+}
+
+void FCortexTcpServer::ProcessClientDataWhilePaused()
+{
+	// The core ticker is not running: keep the heartbeat fresh so its first tick after the resume
+	// does not report the whole pause as a game thread stall.
+	LastTickTime.Store(FPlatformTime::Seconds());
+	PromotePendingSockets();
+	AnswerRequestsBlockedByPause();
+
+	// A dispatcher further up the stack may be blocked inside this very pass, so work from a snapshot and
+	// never destroy a socket here: retire failures through PendingClientDisconnects for the normal pass.
+	// That includes the socket whose own request is blocked: its client has been answered and its next call
+	// (resume, list) arrives on the same connection.
+	const TArray<FSocket*> Snapshot = ClientSockets;
+	for (FSocket* Socket : Snapshot)
+	{
+		if (PendingClientDisconnects.Contains(Socket))
+		{
+			continue;
+		}
+
+		if (!FlushPendingResponses(Socket))
+		{
+			PendingClientDisconnects.Add(Socket);
+			continue;
+		}
+		if (PendingResponses.Contains(Socket))
+		{
+			continue;
+		}
+		if (!ProcessSingleClient(Socket))
+		{
+			PendingClientDisconnects.Add(Socket);
+		}
+	}
 }
 
 bool FCortexTcpServer::SendResponse(FSocket* InClientSocket, const FString& ResponseString)
@@ -713,6 +1020,7 @@ void FCortexTcpServer::DestroyClientSocket(FSocket* InClientSocket)
 
 	PendingClientDisconnects.Remove(InClientSocket);
 	ReceiveBuffers.Remove(InClientSocket);
+	ClientInfos.Remove(InClientSocket);
 	PendingResponses.Remove(InClientSocket);
 
 	TArray<int32> DeferredIdsToRemove;
@@ -799,7 +1107,7 @@ void FCortexTcpServer::CheckDeferredTimeouts()
 	for (const int32 DeferredId : TimedOutDeferred)
 	{
 		FCortexCommandResult TimeoutResult = FCortexCommandRouter::Error(
-			CortexErrorCodes::InvalidOperation,
+			CortexErrorCodes::Timeout,
 			TEXT("Deferred command timed out"));
 		SendDeferredResponse(DeferredId, TimeoutResult);
 	}

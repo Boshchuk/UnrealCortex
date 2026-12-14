@@ -22,6 +22,7 @@
 #include "Misc/SecureHash.h"
 #include "Operations/CortexBPAssetOps.h"
 #include "Operations/CortexBPCommandParams.h"
+#include "Operations/CortexBPDirtyPackageReport.h"
 #include "Operations/CortexBPGuardedRun.h"
 #include "Operations/CortexBPMigrationGuard.h"
 #include "Operations/CortexBPSCSSupport.h"
@@ -90,6 +91,39 @@ namespace
 		return FBlueprintEditorUtils::PropertyValueFromString(Property, Snap.Text, reinterpret_cast<uint8*>(Container), Container);
 	}
 
+	/** The object path inside an exported reference (`Class'/Game/X.X_C'`) or the text itself. */
+	FString ObjectReferencePath(const FString& Text)
+	{
+		FString Path = Text.TrimStartAndEnd();
+		if (Path.IsEmpty() || Path.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+		{
+			return FString();
+		}
+		int32 FirstQuote = INDEX_NONE;
+		int32 LastQuote = INDEX_NONE;
+		if (Path.FindChar(TCHAR('\''), FirstQuote) && Path.FindLastChar(TCHAR('\''), LastQuote) && LastQuote > FirstQuote)
+		{
+			Path = Path.Mid(FirstQuote + 1, LastQuote - FirstQuote - 1);
+		}
+		return Path;
+	}
+
+	/** True when Object is the reference the caller wrote, as a path or an object/class name. */
+	bool ObjectReferenceMatches(const UObject* Object, const FString& Text)
+	{
+		const FString Path = ObjectReferencePath(Text);
+		if (Path.IsEmpty())
+		{
+			return Object == nullptr;
+		}
+		if (Object == nullptr)
+		{
+			return false;
+		}
+		return Object->GetPathName().Equals(Path, ESearchCase::IgnoreCase)
+			|| Object->GetName().Equals(Path, ESearchCase::IgnoreCase);
+	}
+
 	bool ValueEquals(const FProperty* Property, const UObject* Container, const FValueSnap& Snap)
 	{
 		const FValueSnap Now = CaptureValue(Property, Container);
@@ -100,6 +134,12 @@ namespace
 		if (Snap.bNumeric && Now.bNumeric)
 		{
 			return Property->IsA<FFloatProperty>() ? static_cast<float>(Snap.Number) == static_cast<float>(Now.Number) : Snap.Number == Now.Number;
+		}
+		if (const FObjectProperty* ObjectProperty = CastField<FObjectProperty>(Property))
+		{
+			// The CDO export text names the reference's class (`BlueprintGeneratedClass'/Game/...'`), while a
+			// caller-supplied default is usually the plain path; compare the reference, not its spelling.
+			return ObjectReferenceMatches(ObjectProperty->GetObjectPropertyValue_InContainer(Container), Snap.Text);
 		}
 		return Snap.Text == Now.Text;
 	}
@@ -553,11 +593,6 @@ FCortexBPAdoptMemberOps::FAdoptPlan FCortexBPAdoptMemberOps::BuildPlan(
 			Refuse(CortexErrorCodes::InvalidField, FString::Printf(TEXT("'%s' is declared by %s, which is not a native class"), *Request.NativeProperty, *Native->GetOwnerClass()->GetName()));
 			continue;
 		}
-		if (!Native->HasAnyPropertyFlags(CPF_BlueprintVisible))
-		{
-			Refuse(CortexErrorCodes::InvalidField, FString::Printf(TEXT("Native property '%s' is not Blueprint visible; nodes could not resolve to it"), *Request.NativeProperty));
-			continue;
-		}
 
 		const int32 Index = FBlueprintEditorUtils::FindNewVariableIndex(Blueprint, VariableName);
 		if (Index == INDEX_NONE)
@@ -575,6 +610,14 @@ FCortexBPAdoptMemberOps::FAdoptPlan FCortexBPAdoptMemberOps::BuildPlan(
 			}
 			Mapping.State = TEXT("engine_already_adopted");
 			Mapping.TypeMatch = TEXT("verified");
+			if (!Native->HasAnyPropertyFlags(CPF_BlueprintVisible))
+			{
+				// The variable is already gone, so the engine replaced it. A node cannot resolve to a property that is not Blueprint
+				// visible, so any node still naming it stays unresolved (it is listed under referencing_nodes).
+				Mapping.Warnings.Add(FString::Printf(
+					TEXT("Native property '%s' is not Blueprint visible: no node can resolve to it, so nodes that still name '%s' stay unresolved"),
+					*Request.NativeProperty, *Request.BpVariable));
+			}
 			const UObject* Cdo = GeneratedCdo(Blueprint);
 			const FProperty* Current = Cdo != nullptr ? FindFProperty<FProperty>(Cdo->GetClass(), NativeName) : nullptr;
 			if (Request.bHasDefault && bTransferDefault)
@@ -612,6 +655,11 @@ FCortexBPAdoptMemberOps::FAdoptPlan FCortexBPAdoptMemberOps::BuildPlan(
 		{
 			const FBPVariableDescription& Variable = Blueprint->NewVariables[Index];
 			Mapping.State = TEXT("variable_present");
+			if (!Native->HasAnyPropertyFlags(CPF_BlueprintVisible))
+			{
+				Refuse(CortexErrorCodes::InvalidField, FString::Printf(TEXT("Native property '%s' is not Blueprint visible; nodes could not resolve to it. Adoption of a non-visible property is only recorded after the Blueprint variable '%s' is gone"), *Request.NativeProperty, *Request.BpVariable));
+				continue;
+			}
 			if (Request.bHasDefault)
 			{
 				Refuse(CortexErrorCodes::InvalidField, FString::Printf(TEXT("'default' only applies when the engine already adopted '%s'; the Blueprint default is transferred"), *Request.BpVariable));
@@ -1446,11 +1494,17 @@ namespace
 				}
 				if (!Mapping.bRename && Mapping.TypeMatch == TEXT("exact") && bTransferDefault)
 				{
-					const TSharedPtr<FJsonObject> Member = FindDifference(TEXT("cdo"), Mapping.NativeProperty);
-					if (Member.IsValid() && Member->GetStringField(TEXT("kind")) != TEXT("moved"))
+					// A transient native target is runtime state for the migration decision: do not require its
+					// CDO record to be moved (#291). The variables check above still proves the source variable's removal.
+					const FProperty* TransientMember = Target->GeneratedClass ? FindFProperty<FProperty>(Target->GeneratedClass, *Mapping.NativeProperty) : nullptr;
+					if (TransientMember == nullptr || !TransientMember->HasAnyPropertyFlags(CPF_Transient))
 					{
-						OutError = FString::Printf(TEXT("The CDO value of '%s' did not survive the move (%s)"), *Mapping.NativeProperty, *Member->GetStringField(TEXT("kind")));
-						return false;
+						const TSharedPtr<FJsonObject> Member = FindDifference(TEXT("cdo"), Mapping.NativeProperty);
+						if (Member.IsValid() && Member->GetStringField(TEXT("kind")) != TEXT("moved"))
+						{
+							OutError = FString::Printf(TEXT("The CDO value of '%s' did not survive the move (%s)"), *Mapping.NativeProperty, *Member->GetStringField(TEXT("kind")));
+							return false;
+						}
 					}
 				}
 			}
@@ -1547,6 +1601,9 @@ namespace
 			return bRestored;
 		};
 
+		// The compile and reinstancing can dirty placed-instance and map packages even when no carried value
+		// changed; report exactly the packages that became dirty so the caller can discard them deliberately.
+		const FCortexBPDirtyPackageReport DirtyPackages;
 		FCortexCommandResult Result = FCortexBPGuardedRun::Execute(Spec);
 		if (!Result.bSuccess)
 		{
@@ -1557,6 +1614,9 @@ namespace
 			FString Readback;
 			const bool bAdopted = Result.ErrorDetails->TryGetStringField(TEXT("readback_status"), Readback) && Readback == TEXT("matched");
 			Result.ErrorDetails->SetBoolField(TEXT("adopted"), bAdopted);
+			// A failed apply can still have dirtied packages (a failed persistence after a verified readback,
+			// or recovery compiles); the caller must be able to discard them deliberately too.
+			Result.ErrorDetails->SetArrayField(TEXT("dirty_packages"), ToJsonStrings(DirtyPackages.GetNewlyDirtyPackageNames()));
 			Plan->AppendTo(Result.ErrorDetails.ToSharedRef());
 			return Result;
 		}
@@ -1589,6 +1649,7 @@ namespace
 			Warnings.Append(Mapping.Warnings);
 		}
 		Data->SetArrayField(TEXT("warnings"), ToJsonStrings(Warnings));
+		Data->SetArrayField(TEXT("dirty_packages"), ToJsonStrings(DirtyPackages.GetNewlyDirtyPackageNames()));
 
 		UE_LOG(LogCortexBlueprint, Log, TEXT("Adopted %d native member(s) in %s"), Plan->Mappings.Num(), *AssetPath);
 		return Result;

@@ -298,6 +298,7 @@ bool FCortexBPNestedGraphReadPlainOutputTest::RunTest(const FString& Parameters)
 			Expected->SetStringField(TEXT("query"), TEXT("PlainPinNeedle"));
 			Expected->SetNumberField(TEXT("match_count"), 1);
 			Expected->SetBoolField(TEXT("truncated"), false);
+			Expected->SetArrayField(TEXT("searched"), { Str(TEXT("pins")) });
 			Expected->SetArrayField(TEXT("matches"), { Obj(Match) });
 			TestTrue(FString::Printf(TEXT("search output is exactly the legacy shape; actual: %s"), *Serialize(Search.Data)),
 				FJsonValue::CompareEqual(FJsonValueObject(Expected), FJsonValueObject(Search.Data)));
@@ -319,6 +320,9 @@ bool FCortexBPNestedGraphReadPlainOutputTest::RunTest(const FString& Parameters)
 				Entry->SetStringField(TEXT("node_id"), NodeId);
 				Entry->SetBoolField(TEXT("live"), bLive);
 				Entry->SetNumberField(TEXT("functional_nodes"), 0);
+				Entry->SetNumberField(TEXT("direct_functional_nodes"), 0);
+				Entry->SetNumberField(TEXT("macro_instances"), 0);
+				Entry->SetNumberField(TEXT("macro_expansion_nodes"), 0);
 				Entry->SetNumberField(TEXT("conditionals"), 0);
 				Entry->SetNumberField(TEXT("variable_gets"), 0);
 				Entry->SetNumberField(TEXT("max_getter_fanout"), 0);
@@ -345,10 +349,18 @@ bool FCortexBPNestedGraphReadPlainOutputTest::RunTest(const FString& Parameters)
 
 			TSharedPtr<FJsonObject> Totals = MakeShared<FJsonObject>();
 			Totals->SetNumberField(TEXT("functional_nodes"), 0);
+			Totals->SetNumberField(TEXT("direct_functional_nodes"), 0);
+			Totals->SetNumberField(TEXT("macro_instances"), 0);
+			Totals->SetNumberField(TEXT("macro_expansion_nodes"), 0);
 			Totals->SetNumberField(TEXT("unreachable_nodes"), 1);
 			Totals->SetNumberField(TEXT("disabled_nodes"), 3);
 			Totals->SetNumberField(TEXT("ghost_entries"), 3);
 			Totals->SetNumberField(TEXT("entries"), 4);
+			// Issue 277: the enabled construction-script entry, no result node, and every authored node
+			// (three disabled default events, the unreachable call, the construction entry).
+			Totals->SetNumberField(TEXT("entry_nodes"), 1);
+			Totals->SetNumberField(TEXT("result_nodes"), 0);
+			Totals->SetNumberField(TEXT("all_nodes"), 5);
 
 			TSharedPtr<FJsonObject> Thresholds = MakeShared<FJsonObject>();
 			Thresholds->SetNumberField(TEXT("max_nodes_per_entry"), 10);

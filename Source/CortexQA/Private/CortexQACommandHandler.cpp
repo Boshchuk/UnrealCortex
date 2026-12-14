@@ -2,9 +2,13 @@
 #include "CortexCommandRouter.h"
 #include "CortexTypes.h"
 #include "Operations/CortexQAActionOps.h"
+#include "Operations/CortexQADelegateOps.h"
 #include "Operations/CortexQAAssertOps.h"
 #include "Operations/CortexQASetupOps.h"
+#include "Operations/CortexQACallWatchOps.h"
+#include "Operations/CortexQASoundOps.h"
 #include "Operations/CortexQAWorldOps.h"
+#include "Operations/CortexQAWidgetOps.h"
 
 FCortexQACommandHandler::FCortexQACommandHandler() = default;
 
@@ -55,9 +59,33 @@ FCortexCommandResult FCortexQACommandHandler::Execute(
     {
         return FCortexQASetupOps::SetRandomSeed(Params);
     }
+    if (Command == TEXT("broadcast_delegate"))
+    {
+        return FCortexQADelegateOps::BroadcastDelegate(Params);
+    }
     if (Command == TEXT("assert_state"))
     {
         return FCortexQAAssertOps::AssertState(Params);
+    }
+    if (Command == TEXT("interact_widget"))
+    {
+        return FCortexQAWidgetOps::InteractWidget(Params);
+    }
+    if (Command == TEXT("start_sound_recording"))
+    {
+        return FCortexQASoundOps::StartSoundRecording(Params);
+    }
+    if (Command == TEXT("stop_sound_recording"))
+    {
+        return FCortexQASoundOps::StopSoundRecording(Params);
+    }
+    if (Command == TEXT("start_call_watch"))
+    {
+        return FCortexQACallWatchOps::StartCallWatch(Params);
+    }
+    if (Command == TEXT("stop_call_watch"))
+    {
+        return FCortexQACallWatchOps::StopCallWatch(Params);
     }
 
     return FCortexCommandRouter::Error(
@@ -77,8 +105,8 @@ TArray<FCortexCommandInfo> FCortexQACommandHandler::GetSupportedCommands() const
         FCortexCommandInfo{ TEXT("get_actor_state"), TEXT("Get detailed state for a specific actor in PIE") }
             .Required(TEXT("actor"), TEXT("string"), TEXT("Actor identifier")),
         FCortexCommandInfo{ TEXT("get_player_state"), TEXT("Get detailed player pawn/controller state in PIE") },
-        FCortexCommandInfo{ TEXT("look_at"), TEXT("Rotate player control to face a target actor or world location") }
-            .Required(TEXT("target"), TEXT("object"), TEXT("Target actor or world-space location")),
+        FCortexCommandInfo{ TEXT("look_at"), TEXT("Rotate player control to face a target actor or world location. Aims from the camera viewpoint (PlayerCameraManager camera location, else the pawn view location), not the pawn origin; the response reports control_rotation and view_origin [x,y,z]") }
+            .Required(TEXT("target"), TEXT("object"), TEXT("Target actor name or world-space [x,y,z] location")),
         FCortexCommandInfo{ TEXT("interact"), TEXT("Inject interaction key input for gameplay interaction") }
             .Required(TEXT("target"), TEXT("object"), TEXT("Target actor or world-space location"))
             .Optional(TEXT("key"), TEXT("string"), TEXT("Interaction key"))
@@ -92,6 +120,7 @@ TArray<FCortexCommandInfo> FCortexQACommandHandler::GetSupportedCommands() const
             .Optional(TEXT("timeout"), TEXT("number"), TEXT("Wait timeout in seconds"))
             .Optional(TEXT("actor"), TEXT("string"), TEXT("Actor for actor-scoped conditions"))
             .Optional(TEXT("property"), TEXT("string"), TEXT("Property path to inspect"))
+            .Optional(TEXT("distance"), TEXT("number"), TEXT("Distance threshold for player_near (default 200)"))
             .Optional(TEXT("value"), TEXT("object"), TEXT("Expected value")),
         FCortexCommandInfo{ TEXT("teleport_player"), TEXT("Teleport player pawn to location/rotation in PIE") }
             .Required(TEXT("location"), TEXT("array"), TEXT("World-space teleport destination"))
@@ -100,14 +129,45 @@ TArray<FCortexCommandInfo> FCortexQACommandHandler::GetSupportedCommands() const
             .Required(TEXT("actor"), TEXT("string"), TEXT("Actor identifier"))
             .Required(TEXT("property"), TEXT("string"), TEXT("Property path"))
             .Required(TEXT("value"), TEXT("object"), TEXT("Property value")),
+        FCortexCommandInfo{ TEXT("broadcast_delegate"), TEXT("Broadcast a multicast delegate (inline or sparse) on a PIE actor or one of its components, to exercise the bound handlers. Every signature parameter must be supplied in args; out/return parameters are refused. The response reports bound_count, the number of listeners before the broadcast") }
+            .Required(TEXT("actor"), TEXT("string"), TEXT("Actor identifier (label, name or path)"))
+            .Optional(TEXT("component"), TEXT("string"), TEXT("Component name on the actor that owns the delegate; omit to use the actor itself"))
+            .Required(TEXT("delegate"), TEXT("string"), TEXT("Multicast delegate property name"))
+            .Optional(TEXT("args"), TEXT("object"), TEXT("Signature parameters by name; object parameters take an object path, e.g. {\"Target\": \"/Game/Map.Map:PersistentLevel.Actor\", \"Code\": 7}")),
         FCortexCommandInfo{ TEXT("set_random_seed"), TEXT("Set deterministic random seed in PIE world") }
             .Required(TEXT("seed"), TEXT("number"), TEXT("Random seed value")),
         FCortexCommandInfo{ TEXT("assert_state"), TEXT("Assert gameplay state using flat condition parameters") }
             .Required(TEXT("type"), TEXT("string"), TEXT("Assertion type"))
             .Optional(TEXT("actor"), TEXT("string"), TEXT("Actor for actor-scoped assertions"))
             .Optional(TEXT("property"), TEXT("string"), TEXT("Property path"))
+            .Optional(TEXT("distance"), TEXT("number"), TEXT("Distance threshold for player_near (default 200)"))
             .Optional(TEXT("value"), TEXT("object"), TEXT("Observed value"))
             .Optional(TEXT("expected"), TEXT("object"), TEXT("Expected value"))
             .Optional(TEXT("message"), TEXT("string"), TEXT("Assertion failure context")),
+        FCortexCommandInfo{ TEXT("interact_widget"), TEXT("Send pointer press, release, click, hover, or scroll to a world-space UWidgetComponent in PIE using its own hit testing, targeted by widget-space x/y or child widget_name; reports which widget received the event") }
+            .Required(TEXT("actor"), TEXT("string"), TEXT("PIE actor identifier"))
+            .Required(TEXT("action"), TEXT("string"), TEXT("click, press, release, hover, or scroll"))
+            .Optional(TEXT("component"), TEXT("string"), TEXT("WidgetComponent name on the actor; optional when the actor has a single WidgetComponent"))
+            .Optional(TEXT("widget_name"), TEXT("string"), TEXT("Child UWidget name inside the component's UserWidget; mutually exclusive with x/y"))
+            .Optional(TEXT("x"), TEXT("number"), TEXT("Widget-space X coordinate"))
+            .Optional(TEXT("y"), TEXT("number"), TEXT("Widget-space Y coordinate"))
+            .Optional(TEXT("button"), TEXT("string"), TEXT("left (default), right, or middle; for click/press/release"))
+            .Optional(TEXT("scroll_delta"), TEXT("number"), TEXT("Finite non-zero scroll wheel delta; required for scroll"))
+            .StrictParams(),
+        FCortexCommandInfo{ TEXT("start_sound_recording"), TEXT("Start recording sound starts reported by the audio device, including 2D one-shot sounds that create no audio component. Not sampled: every start is announced, so short sounds are not missed. Does not require PIE. Only one recording is active at a time; end it with stop_sound_recording") }
+            .Optional(TEXT("duration"), TEXT("number"), TEXT("Window in seconds (> 0, <= 600) after which starts are no longer recorded; omit to record until stopped"))
+            .Optional(TEXT("max_events"), TEXT("number"), TEXT("Integer 1-10000, default 1000; starts beyond it are counted in dropped_count"))
+            .StrictParams(),
+        FCortexCommandInfo{ TEXT("stop_sound_recording"), TEXT("Stop the active sound recording and return its starts in order: sound (asset path), time_seconds since start_sound_recording, play_order, world (name, empty when the sound has no world), world_id, owner, audio_component. Also count, dropped_count, window_ended (a duration window had elapsed) and elapsed_seconds") }
+            .StrictParams(),
+        FCortexCommandInfo{ TEXT("start_call_watch"), TEXT("Start recording calls of chosen UFUNCTIONs on live objects (call watch), for parity checks of calls that leave no readable state. Recorded: calls that reach UFunction::Invoke, i.e. ProcessEvent (native code calling a UFUNCTION or a Blueprint event) and script-VM calls to native functions. Not recorded: a Blueprint function called from Blueprint script, direct C++-to-C++ calls, calls off the game thread; the response lists these limitations. Output and non-const reference parameters, interface functions and custom-thunk functions are refused. Does not require PIE. Only one watch is active at a time; end it with stop_call_watch, which restores the functions") }
+            .Optional(TEXT("class"), TEXT("string"), TEXT("Class path whose instances (and subclass instances, including subclass overrides) are watched; exactly one of class or object"))
+            .Optional(TEXT("object"), TEXT("string"), TEXT("Object path of the single object to watch; exactly one of class or object"))
+            .Required(TEXT("functions"), TEXT("array"), TEXT("Names of UFUNCTIONs to watch"))
+            .Optional(TEXT("duration"), TEXT("number"), TEXT("Window in seconds (> 0, <= 600) after which calls are no longer recorded; omit to record until stopped"))
+            .Optional(TEXT("max_events"), TEXT("number"), TEXT("Integer 1-10000, default 1000; calls beyond it are counted in dropped_count"))
+            .StrictParams(),
+        FCortexCommandInfo{ TEXT("stop_call_watch"), TEXT("Stop the active call watch, restore the watched functions and return the calls in order: order, function, target (object path), target_class, time_seconds since start_call_watch, frame (relative to the start frame), world_time_seconds (null without a world), caller (object and function when a script caller is known, else null) and args (parameter values serialized like the readbacks). Also count, dropped_count, window_ended, elapsed_seconds and start_frame") }
+            .StrictParams(),
     };
 }

@@ -1,6 +1,7 @@
 #include "CortexQAUtils.h"
 
 #include "CortexPIEUtils.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/GameStateBase.h"

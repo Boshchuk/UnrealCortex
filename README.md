@@ -1,9 +1,9 @@
 # UnrealCortex
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Unreal%20Engine-5.6%2B-blue?style=flat-square&logo=unrealengine" alt="UE 5.6+">
+  <img src="https://img.shields.io/badge/Unreal%20Engine-5.8%2B-blue?style=flat-square&logo=unrealengine" alt="UE 5.8+">
   <img src="https://img.shields.io/badge/Type-Editor%20Only-green?style=flat-square" alt="Editor Only">
-  <img src="https://img.shields.io/badge/Modules-15-lightgrey?style=flat-square" alt="15 Modules">
+  <img src="https://img.shields.io/badge/Modules-19-lightgrey?style=flat-square" alt="19 Modules">
   <img src="https://img.shields.io/badge/Python-3.10%2B-yellow?style=flat-square&logo=python" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square" alt="MIT">
 </p>
@@ -12,14 +12,14 @@
 
 Your AI assistant can already write code. UnrealCortex lets it work *inside* the editor — querying DataTables, editing Blueprint graphs, building UMG hierarchies, placing actors, converting Blueprints to C++, analyzing Blueprints for bugs and performance issues, generating 3D assets, playing and testing your game autonomously, and replaying gameplay you recorded by hand, frame for frame. No copy-pasting, no file exports. Changes appear live with full undo support.
 
-> **Status:** v0.4.6 Beta — All 15 modules shipped and tested.
+> **Status:** v0.4.101 Beta — All 19 modules shipped and tested.
 
 ---
 
 ## What AI Can Do
 
 <details>
-<summary><strong>Data — CortexData</strong> &nbsp;·&nbsp; 26 commands &nbsp;·&nbsp; DataTables, GameplayTags, DataAssets, CurveTables, StringTables</summary>
+<summary><strong>Data — CortexData</strong> &nbsp;·&nbsp; 43 commands &nbsp;·&nbsp; DataTables, GameplayTags, DataAssets, CurveTables, StringTables</summary>
 
 <br>
 
@@ -68,6 +68,11 @@ Every mutation wrapped in `FScopedTransaction`. Large responses auto-truncate wi
 
 **Animations:** Create animations with stable Designer variable identities; inspect bindings and guardedly author float, `FLinearColor`, and `FSlateColor` tracks. Widget addition registers the actual UObject name through `OnVariableAdded`. Animation creation refuses widget/animation identity collisions and, only for a legacy empty GUID map, initializes all source-widget and existing-animation identities deterministically before registering the new animation; populated identities remain unchanged. Sections default to `RestoreState`; explicit `completion_mode: "KeepState"` preserves one-shot state effects. Completion mode accepts only those exact strings, not null, booleans or other names. Binding/track writes require fresh content fingerprints and separate preview/apply; compile and save explicitly.
 
+**Live widgets in PIE:** `umg.get_live_widgets` reads the `UUserWidget` instances of a class (`widget_class`: Widget Blueprint asset path, generated class path or native class name) in the PIE world, including widgets that are not in the viewport. Instances are ordered by creation counter. For each named child widget it reports `visibility`, `is_enabled`, `render_opacity`, `geometry` (including `render_scale` excluding layout DPI scale), `text` (with `text_source`: `slate` for the effective value, `property` otherwise), stored `style` values (text color and font, image brush resource, image size and tint, button state brushes, border brush) and `bindings` (the names of bound property delegates). Active CommonUI switcher/container transitions are flagged via `transition_active` and `active_transitions`, and `wait_for_transitions` (with optional `transition_timeout`) waits for active transitions to settle before reading or snapshotting. Children are found by name, so bound widgets that Blueprint cannot see are reported too. Requested names that do not exist are listed in `missing`. Reflected properties declared below `UUserWidget` are included as `properties`. `umg.snapshot_live_widgets` saves the readback under a `label` (`Saved/Cortex/WidgetSnapshots/<label>.json`). `umg.diff_live_widgets` takes only `label`: it re-reads with the stored selectors and reports `"<d> of <n> entries differ"` with the differing keys (for example `[0].widgets.Title.text`), unmatched instances, and `complete: false` when either side was truncated.
+- **Non-default properties:** `umg.get_widget` and `umg.get_tree` surface editable non-default widget properties (`non_default_properties`, including `USizeBox` overrides gated by `bOverride_*`).
+
+- **Inspect and drive the live screen:** `umg.get_live_tree` returns the viewport-managed PIE screen as a bounded tree (`children` are direct children; geometry in Slate screen space and viewport pixels; effective `enabled`, where a disabled ancestor disables the subtree; `focusable`/`focused`; text; and a stable `ref` per widget). `umg.find_live` filters the same population by `name`/`class`/`text`/`visible_only` (effective visibility). `out_path` writes the complete tree to a JSON file (reported as `bytes`) when the 40k MCP response budget would otherwise refuse it. `umg.act` hit-tests a ref before sending click/double_click/right_click/type/scroll/focus (or `release_held`): a widget under an overlay, hidden/disabled (including an ancestor), zero-sized, off-screen or otherwise unreachable returns `refused: true` with `refused_reason` and a `refused_by` identity naming the blocker. Pointer actions release on the next tick and answer deferred; a second overlapping pointer act is `INVALID_OPERATION` until the first releases, and `release_held` is the escape. Expired refs return `WIDGET_REF_STALE`. Popups in separate Slate windows (combo dropdowns, menus, tooltips) are not part of this viewport surface. Requires PIE.
+
 **Example tasks:** *"Build a main menu with Play, Settings, and Quit buttons in a vertical box"* · *"Change the health bar color to red when below 25%"* · *"Add a fade-in animation to the game over screen"*
 
 </details>
@@ -104,6 +109,60 @@ Every mutation wrapped in `FScopedTransaction`. Large responses auto-truncate wi
 
 </details>
 
+
+<details>
+<summary><strong>Niagara — CortexNiagara</strong> &nbsp;·&nbsp; Inspect and author Niagara systems, emitters, modules and runtime parameters</summary>
+
+<br>
+
+**Inspection:** List system assets; read emitters with their version, sim target and per-script compile status; read each emitter's four script stacks with module inputs, value modes and resolved values; read user parameters and their defaults; read the last compile result with events attributed to the calling module and pin. Read paths never construct a Niagara view model, so they never request a compile or restart a live instance.
+
+**Guarded authoring:** Create a system (empty or from a template), add an emitter from a template, add a module to a stack with optional inputs, set one local module input value, and set a user parameter default. Mutations require `expected_fingerprint` (a Niagara content CRC over graph change IDs, rapid-iteration stores and exposed parameters), support `dry_run`, and default `save` to `false`. Structural edits run through Niagara's own external edit utilities, which request one compile and reinitialize that system's live instances exactly as the editor does.
+
+**Runtime:** List a component's user parameters, declared defaults and authored overrides; set a user parameter on a live component without recompiling; and request a compile with `compile wait=true` (deferred, non-blocking) that returns per-script diagnostics. Structural edits ask for a compile; the engine can coalesce it while another compile is outstanding, so run `compile wait=true` after a structural batch.
+
+**Boundary:** Stateless emitter stacks, renderer authoring, emitter version merge, simulation-stage/event stack authoring, and data-interface/object/dynamic module input values are not exposed. Spawning stays in `level`/`editor`.
+
+**Example tasks:** *"What modules run in this emitter's particle update stack and with what values?"* · *"Add a spawn-rate module to the emitter update stack at 25/s and compile"* · *"Set the effect's User.Color to red and show me the result in PIE"*
+
+</details>
+
+<details>
+<summary><strong>MetaSound — CortexMetaSound</strong> &nbsp;·&nbsp; Build procedural, parameter-driven Sources and Patches with the engine Builder API</summary>
+
+<br>
+
+**Creation:** `create_source` builds a source with an output `format` (`mono`, `stereo`, `quad`, `5.1`, `7.1`) and `one_shot` (false for a loop); `create_patch` builds a callable patch. Both save by default and refuse an existing package.
+
+**Graph authoring:** `get_graph` returns one page's canonical document — nodes with their class and per-pin literals, edges, graph inputs/outputs and a write fingerprint. `add_node` resolves `Namespace.Name[.Variant]` classes (the standard sine is `UE.Sine.Audio`) or a unique bare name; `connect`, `set_input`, `add_graph_input` and `add_graph_output` take lists and are all-or-nothing. Multi-page documents require an explicit `page`; an already-connected input is refused rather than silently rewired.
+
+**Guarded writes:** Every mutation requires `expected_fingerprint` from `get_graph` (a content CRC over every page), supports `dry_run`, and defaults `save` to false. A refusal leaves the document unchanged.
+
+**Compile and audition:** `compile` reports structural diagnostics with the node and pin named (`MISSING_REQUIRED_INPUT`, `UNKNOWN_NODE_CLASS`, `BROKEN_EDGE`). `audition` plays a source for a bounded window on a real audio component and reports `generator_created`, proving the graph reached a MetaSound generator; it refuses compile-broken sources before playback.
+
+**Boundary:** Page authoring/removal, graph variables, node/connection removal, presets and custom native node classes are not exposed. Audition needs a live audio device; a patch has no playback surface.
+
+**Example tasks:** *"Create a looping mono engine source with a frequency graph input and a sine oscillator wired to the output"* · *"Why doesn't this MetaSound compile? Name the missing pin"* · *"Audition this source for two seconds and tell me whether a generator was created"*
+
+</details>
+
+<details>
+<summary><strong>MVVM — CortexMVVM</strong> &nbsp;·&nbsp; Data-driven Widget Blueprints through the engine's ModelViewViewModel plugin</summary>
+
+<br>
+
+**Viewmodels:** `create_viewmodel` makes a viewmodel Blueprint (parent `MVVMViewModelBase`); `add_property` adds a typed variable that is Field Notify by default and verifies the compiled class registers it, so a setter broadcasts to bound widgets. `attach` adds the viewmodel to a Widget Blueprint with a `name` and a `creation_type` (`manual` is the engine default, `create_instance` makes the widget own one); names that collide with a widget or member are refused.
+
+**Bindings:** `bind_property` binds a widget property (or one-argument function such as a list's `SetListItems`) to a viewmodel property. A type mismatch is refused with `CONVERSION_REQUIRED` and the candidate `Class:Function` names; a conversion is checked against the types before anything is written. `bind_event` calls a viewmodel function from a widget event delegate, `add_condition` drives a widget field from a viewmodel number or bool compared with a constant, and `add_list_extension` creates one entry widget per list item.
+
+**Compile and repair:** Mutators compile by default and return the compile result, because a bound-but-uncompiled widget does nothing. `list_bindings` shows every binding's source, destination, conversion, compile messages and orphan state; `repair` recreates the wrapper graphs of healthy bindings and reports orphans (a deleted widget, a detached viewmodel, a removed field) without deleting them.
+
+**Boundary:** Instanced viewmodels, resolvers, execution-mode overrides, pin splitting and removing bindings are not exposed.
+
+**Example tasks:** *"Create a player viewmodel with a Health int and a Name text, attach it to the HUD and bind the health text with a conversion"* · *"Which bindings in this widget are broken after I deleted the title text?"* · *"Make this list view create one entry widget per viewmodel"*
+
+</details>
+
 <details>
 <summary><strong>Level Design — CortexLevel</strong> &nbsp;·&nbsp; Actor placement, transforms, components, organization, streaming</summary>
 
@@ -130,17 +189,19 @@ Every mutation wrapped in `FScopedTransaction`. Large responses auto-truncate wi
 
 <br>
 
-**PIE lifecycle:** Start, stop, pause, resume, and restart Play-In-Editor sessions. Deferred cancellation is correlated with its start-request generation: late cleanup from a stopped session cannot terminate a newer start or its input/callback ownership. Duplicate cancellation coalesces to one owned deferred ticker; genuine current-request cancellation still reports termination and performs cleanup.
+**PIE lifecycle:** Start, stop, pause, resume, and restart Play-In-Editor sessions. `start_pie`/`restart_pie` take `mode`: `selected_viewport` (default; plays in the active level viewport) or `new_window` (a floating PIE window); any other value is refused with `INVALID_FIELD`. Deferred cancellation is correlated with its start-request generation: late cleanup from a stopped session cannot terminate a newer start or its input/callback ownership. Duplicate cancellation coalesces to one owned deferred ticker; genuine current-request cancellation still reports termination and performs cleanup.
 
-**Viewport:** Get and set editor-client camera position/rotation, capture the active viewport with explicit source/provenance, and switch render modes (including Lit + MeshEdges wire overlay). Possessed PIE rejects editor-camera movement by default; `allow_during_pie: true` changes only the transient editor client, not the game camera. Game captures do not invent camera poses; ejected/SIE editor views remain controllable.
+**Viewport:** Get and set editor-client camera position/rotation, capture the active viewport with explicit source/provenance, and switch render modes (including Lit + MeshEdges wire overlay). `capture_screenshot` takes `source`: `auto` (default; the PIE viewport while PIE plays, else the active level viewport; it falls back to the scene-only readback, reported as `source: editor` and `includes_ui: false`, when the Slate capture is unavailable, for example a minimized window or an open modal dialog), `editor` (active level viewport, scene only) or `pie` (`PIE_NOT_ACTIVE` without PIE or during Simulate-In-Editor; no fallback). PIE captures read the PIE viewport through Slate, so UMG is included (`includes_ui: true`), for selected-viewport and new-window PIE alike. Possessed PIE rejects editor-camera movement by default; `allow_during_pie: true` changes only the transient editor client, not the game camera. Game captures do not invent camera poses; ejected/SIE editor views remain controllable.
 
-**Input injection:** Press keys or inject typed Enhanced Input values using canonical `action_name` and a scalar or `{x,y,z}`. Single-shot and timed sequences share validation. `inject_input_continuous` supports immediate start/update/stop and deferred positive `duration_ms` starts. Ownership follows the actual subsystem/action pair; stop, PIE teardown, owner destruction, and any client disconnect cancel Cortex-owned runs. Ownership is session-wide, not per-client isolation; game-managed injection is not stopped by an unowned Cortex stop, and already queued input may drain afterward.
+**Input injection:** Press keys or inject typed Enhanced Input values using canonical `action_name` and a scalar or `{x,y,z}`. `action_name` accepts an object path (`/Game/Input/IA_Jump.IA_Jump`), a package path (`/Game/Input/IA_Jump`; an unloaded asset is loaded) or the name of a loaded action. Single-shot and timed sequences share validation. `inject_input_continuous` supports start/update/stop. A start with a positive `duration_ms` replies at once with `injecting: true` and stops itself when the duration ends; `stop` before then reports `owned: true`, and after it `owned: false`. Ownership follows the actual subsystem/action pair; stop, PIE teardown, owner destruction, and any client disconnect cancel Cortex-owned runs. Ownership is session-wide, not per-client isolation; game-managed injection is not stopped by an unowned Cortex stop, and already queued input may drain afterward.
 
-**Mouse input:** `inject_mouse` requires `action: "click"`, `"move"` or `"scroll"`. Optional `x`/`y` are screen-space coordinates; omitted coordinates use the current cursor position. Click defaults to `button: "left"` (also `"right"`/`"middle"`); scroll requires numeric `delta`. This operation has no `duration_ms` contract. Its `dispatched` result reports Slate event dispatch, not proof that the intended gameplay UI target handled a click.
+**Mouse input:** `inject_mouse` requires `action: "click"`, `"move"` or `"scroll"`. Optional `x`/`y` are screen-space coordinates; omitted coordinates use the current cursor position. Click defaults to `button: "left"` (also `"right"`/`"middle"`); scroll requires numeric `delta`. This operation has no `duration_ms` contract. Its `dispatched` result reports Slate event dispatch, not proof that the intended gameplay UI target handled a click. `move` places the real OS cursor and the viewport's cached cursor position at the requested point when it lies inside the PIE viewport (`cursor_moved` reports whether placement succeeded). Every reply reports `hover_possible` (`bool`) and, when `false`, `reason` (`screen_locked`, `no_pie_window`, `pie_window_not_visible`, `modal_dialog_open`, `mouse_captured`, `pie_window_not_under_cursor`).
 
-**Editor management:** Execute console commands. Adjust time dilation. Shutdown/restart editor.
+**PIE cursor:** `set_pie_cursor` puts the cursor at `x`/`y` in PIE viewport pixels for cursor-driven gameplay. It moves the real OS cursor (as absolute Replay events do), so the position the player controller reports follows it until the real mouse moves. The reply includes `player_mouse_position`, `hover_possible` (`bool`), and `reason` when `hover_possible` is `false` (for example `screen_locked` or `pie_window_not_under_cursor`). Positions outside the viewport are refused with `INVALID_FIELD`, and a viewport that holds the mouse with a hidden cursor is refused with `INVALID_OPERATION`. The original cursor position is restored after PIE ends if the cursor was not moved meanwhile.
 
-**Diagnostics:** Query world info, viewport state, recent log output, and editor-wide console variables.
+**Editor management:** Execute console commands (in the PIE world while PIE runs, else in the editor world; `stat` works through the engine Exec route). `capture_stats` averages the engine's hierarchical cycle stats over `frames` (1–600, default 60) and returns trees of `{name, description, inclusive_ms, exclusive_ms, calls_per_frame, children}` with `frame_count` and game-thread `frame_time_ms`. `filter` substrings select matching subtrees (for example a Blueprint function or asset name); `max_depth` and `min_ms` trim the result. The capture waits for its frames up to `timeout_seconds` (default 30, at most 300), and `editor_cmd` waits accordingly. Adjust time dilation. `core.shutdown` defaults to `force: false`: with unsaved packages it is refused with `UNSAVED_CHANGES` (listing `dirty_packages`) and the editor keeps running; the check runs again on the exit tick right before the exit, so a package that becomes dirty meanwhile cancels the shutdown with the same refusal, and the answer is deferred until that tick; a batch step or any route without a deferred response is refused with `INVALID_OPERATION` and arms no exit. `force: true` discards them. `core.list_dirty_packages` lists the unsaved packages. `editor_restart` relaunches the editor with the engine of the running one (its executable, else the `.uproject` `EngineAssociation`), takes the same `force` argument, and succeeds only when the launched process publishes its own port file and reports the project.
+
+**Diagnostics:** Query world info, viewport state (`get_viewport_info` and `get_pie_state` include `screen_locked`, `pie_window_visible`, and `pie_window_frontmost`), recent log output (`get_recent_logs` filters by `severity`, `category` and a case-insensitive `contains` message substring), and editor-wide console variables.
 
 **Trusted Python:** `run_python` executes local Unreal Editor Python through `editor_cmd` as a high-trust escape hatch. Prefer structured Cortex commands first; Python can mutate assets/files, import content, call editor APIs, and trigger project-specific side effects. Output and error detail payloads are bounded before JSON serialization.
 
@@ -157,7 +218,7 @@ Every mutation wrapped in `FScopedTransaction`. Large responses auto-truncate wi
 
 **World queries:** List actors with details, inspect specific actors and the player character at runtime.
 
-**Game actions:** Move the player to locations, interact with objects, look at targets, teleport.
+**Game actions:** Move the player to locations, interact with objects, look at targets, teleport, dispatch world-space `UWidgetComponent` UI events (`click`, `press`, `release`, `hover`, `scroll`) in PIE via `qa.interact_widget` (by local `(x, y)` or child `widget_name`). `broadcast_delegate` broadcasts a dynamic multicast delegate (inline or sparse) on a PIE actor or one of its components, with `args` given by parameter name; every parameter is required, and the reply reports the `signature` and `bound_count`.
 
 **Assertions:** Assert game state conditions, wait for conditions with timeout, record named test steps.
 
@@ -315,7 +376,7 @@ Representative command examples include `data.query_datatable`, `bp.create`, `gr
 
 ### Requirements
 
-- Unreal Engine 5.6+
+- Unreal Engine 5.8+ as packaged: CortexNiagara uses the 5.8+ Niagara external-edit utilities and ships as an unconditional module. The other modules still compile on 5.6+ if the `CortexNiagara` module entry is removed.
 - Python 3.10+ with [uv](https://docs.astral.sh/uv/) (`pip install uv` or see [uv docs](https://docs.astral.sh/uv/getting-started/installation/))
 - An MCP-compatible AI assistant ([Claude Code](https://docs.anthropic.com/en/docs/claude-code), Cursor, OpenCode, etc.)
 
@@ -437,7 +498,7 @@ uv run python -c "import os; print(os.path.abspath('.').replace(chr(92), '/'))"
 
 That prints your project root. Append `/Plugins/Developer/UnrealCortex/MCP` (adjust the subfolder if your install path differs) for the `--directory` value.
 
-Open your project in the Unreal Editor. CortexCore writes `Saved/CortexPort-{PID}.txt` on startup (one per editor instance) — the MCP server discovers it automatically. If the editor is not open, MCP tool calls will return an `EDITOR_NOT_RUNNING` error. If you restart the editor, the MCP server picks up the new port file automatically. Multiple editors can run simultaneously — each gets its own port.
+Open your project in the Unreal Editor. CortexCore writes `Saved/CortexPort-{PID}.txt` on startup (one per editor instance, with `port`, `pid`, `project`, `project_path` and `started_at`) — the MCP server discovers it automatically. One MCP server instance talks to one project: discovery ignores a port file whose `project_path` is another project, a connection that would reach a different editor is refused rather than used, and a port that a recorded editor no longer answers on is never dialled blindly (the error names `CORTEX_PROJECT_DIR` and the searched `Saved/`). If the editor is not open, MCP tool calls will return an `EDITOR_NOT_RUNNING` error. If you restart the editor, the MCP server picks up the new port file automatically. Multiple editors can run simultaneously — each gets its own port. `get_status` reports `connected_editor.project_path` so you can tell which project folder a session is talking to. `editor_restart` returns `state: "ready"` once the relaunched editor was verified, or a positive `state: "starting"` with `editor_pid` and `port_file` while it is alive but still booting — poll any Cortex command instead of starting another editor, and treat a port file that never appears as a Cortex TCP bind failure. The restart forgets the connection's target, including an explicit `CORTEX_PORT` pin, so the relaunched editor is re-discovered from its own port file.
 
 ---
 
@@ -530,7 +591,7 @@ void FMyDomainModule::StartupModule()
 }
 ```
 
-`GetSupportedCommands()` feeds the `get_capabilities` built-in command — the AI can discover what your domain exposes automatically. Drop Python tools into `MCP/tools/mydomain/` and they are discovered at server start with no registration boilerplate.
+`GetSupportedCommands()` feeds the `get_capabilities` built-in command — the AI can discover what your domain exposes automatically. The MCP server registers its tools explicitly: add the domain to `CORE_DOMAINS` or `_OPTIONAL_DOMAINS` in `MCP/src/cortex_mcp/capabilities.py` to get a `mydomain_cmd` router, and wire any composite or standalone tool into `_register_explicit_tools` in `MCP/src/cortex_mcp/server.py` (see `MCP/README.md`).
 
 ### Module Dependencies
 
@@ -549,6 +610,9 @@ void FMyDomainModule::StartupModule()
 | **CortexReflect** | CortexCore | `AssetRegistry` · `BlueprintGraph` · `Kismet` · `UMG` |
 | **CortexGen** | CortexCore | `HTTP` · `Json` · `JsonUtilities` · `AssetTools` · `DeveloperSettings` · `ImageWrapper` · `UnrealEd` |
 | **CortexAnimation** | CortexCore · CortexGraph (shared infrastructure) | `CoreUObject` · `Engine` · `Json` · `JsonUtilities` · `UnrealEd` · `AssetRegistry` · `AnimGraph` · `BlueprintGraph` · `Kismet` · `SlateCore` |
+| **CortexNiagara** | CortexCore · CortexEditor (shared infrastructure) | `CoreUObject` · `Engine` · `Json` · `JsonUtilities` · `AssetRegistry` · `UnrealEd` · `Niagara` · `NiagaraCore` · `NiagaraShader` · `NiagaraEditor` |
+| **CortexMetaSound** | CortexCore | `CoreUObject` · `Engine` · `Json` · `JsonUtilities` · `AssetRegistry` · `UnrealEd` · `MetasoundEngine` · `MetasoundFrontend` · `MetasoundEditor` |
+| **CortexMVVM** | CortexCore | `CoreUObject` · `Engine` · `Json` · `JsonUtilities` · `AssetRegistry` · `UnrealEd` · `BlueprintGraph` · `Kismet` · `KismetCompiler` · `UMG` · `UMGEditor` · `FieldNotification` · `ModelViewViewModel` · `ModelViewViewModelBlueprint` · `ModelViewViewModelEditor` · `Slate` · `SlateCore` |
 | **CortexFrontend** | CortexCore · CortexGen | `Slate` · `SlateCore` · `GraphEditor` · `BlueprintGraph` · `Kismet` · `ImageWrapper` · `EditorScriptingUtilities` · `DesktopPlatform` |
 | **CortexReplay** | CortexCore · CortexEditor | `Slate` · `SlateCore` · `InputCore` · `UnrealEd` · `LevelEditor` · `ToolMenus` · `Json` |
 
@@ -556,7 +620,7 @@ Domain modules depend only on CortexCore (and shared infrastructure: CortexGraph
 
 ### Cook and Packaging Safety
 
-All 15 modules declare `"Type": "Editor"` in `UnrealCortex.uplugin`. Because `Type: Editor` modules are not loaded in non-editor targets (cook, server, game), the `PostEngineInit` load phase is only relevant in the editor. The plugin is never included in cooked or packaged builds.
+All 19 modules declare `"Type": "Editor"` in `UnrealCortex.uplugin`. Because `Type: Editor` modules are not loaded in non-editor targets (cook, server, game), the `PostEngineInit` load phase is only relevant in the editor. The plugin is never included in cooked or packaged builds.
 
 ### Generic Serialization
 
@@ -579,16 +643,8 @@ These are the current boundaries of the beta. They're on the roadmap but not yet
 - **Widget animation track scope:** Guarded authoring supports ordinary named Designer widgets with float/linear-color/Slate-color tracks and linear/constant keys. Root user-widget, slot/dynamic bindings, object/bool/custom tracks, double and cubic interpolation remain unsupported.
 - **Blueprint compile diagnostics:** `bp.compile` returns success/failure with structured diagnostics, but error-to-node mapping depends on compiler message format consistency
 - **Concurrent input sequences:** `run_input_sequence` works correctly for single-agent use; concurrent sequences from multiple agents may route callbacks incorrectly
-- **Reflect coverage:** `query_class_hierarchy` and `find_usages` only see Blueprint classes loaded in memory; unloaded Blueprints are silently skipped
+- **Reflect coverage:** `reflect_cmd` hierarchy and usage reads only see Blueprint classes loaded in memory; unloaded Blueprints are silently skipped
 - **Batch pipeline:** No transactional rollback; if a batch step fails, completed steps are not undone
-
----
-
-## What's Next
-
-| Domain | What AI will be able to do |
-|--------|---------------------------|
-| **CortexNiagara** | Modify particle system parameters, emitter configuration |
 
 ---
 

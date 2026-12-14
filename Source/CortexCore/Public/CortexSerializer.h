@@ -95,14 +95,18 @@ public:
 	/** Serialize FText to JSON with optional string table source metadata. */
 	static TSharedPtr<FJsonObject> TextToJson(const FText& Text);
 
-	/** Normalize string, historical {value,string_table}, or canonical {type,source_kind,value,string_table} FText JSON. */
+	/** Normalize string, historical {value,string_table}, or canonical
+	 *  {type,source_kind,value,string_table} FText JSON. A bare string that spells LOCTABLE(...) or
+	 *  NSLOCTEXT(...) is imported as Unreal export text; a string_table descriptor may omit `value`,
+	 *  which is filled from the reference. */
 	static bool NormalizeTextDescriptor(
 		const TSharedPtr<FJsonValue>& JsonValue,
 		TSharedPtr<FJsonObject>& OutDescriptor,
 		FText* OutText,
 		TArray<FString>& OutErrors);
 
-	/** Deserialize FText from a string or {value, string_table:{table_id,key}} object. */
+	/** Deserialize FText from a string (a literal, or LOCTABLE/NSLOCTEXT export text) or a
+	 *  {value, string_table:{table_id,key}} object whose value may be omitted. */
 	static bool TextFromJson(const TSharedPtr<FJsonValue>& JsonValue, FText& OutText, TArray<FString>& OutWarnings);
 
 	/** Return true when two FText JSON payloads normalize to the same canonical descriptor. */
@@ -133,6 +137,23 @@ public:
 private:
 	/** Create an instanced sub-object from JSON {"_class": "...", "properties": {...}} */
 	static bool JsonToInstancedSubObject(const TSharedPtr<FJsonValue>& JsonValue, const FObjectProperty* ObjProp, void* ValuePtr, UObject* Outer, TArray<FString>& OutWarnings);
+
+	/** StructToJson body that carries the objects already expanded on the current path and the expansion depth. */
+	static TSharedPtr<FJsonObject> StructToJsonInternal(
+		const UStruct* StructType,
+		const void* StructData,
+		const TSet<FString>* FieldFilter,
+		TArray<const UObject*>& ExpandedObjects,
+		int32 Depth,
+		int32 MaxDepth);
+
+	/** PropertyToJson body that carries the objects already expanded on the current path and the expansion depth. */
+	static TSharedPtr<FJsonValue> PropertyToJsonInternal(
+		const FProperty* Property,
+		const void* ValuePtr,
+		TArray<const UObject*>& ExpandedObjects,
+		int32 Depth,
+		int32 MaxDepth);
 
 	/** Build schema for a single property */
 	static TSharedPtr<FJsonObject> GetPropertySchema(const FProperty* Property);

@@ -14,6 +14,8 @@ struct FCortexRegisteredDomain
 	FString DisplayName;
 	FString Version;
 	TSharedPtr<ICortexDomainHandler> Handler;
+	/** Handler->GetSupportedCommands() snapshot keyed by command name; every table is static. */
+	TMap<FString, FCortexCommandInfo> Commands;
 };
 
 // Forward declaration
@@ -58,6 +60,9 @@ public:
 	/** Returns true if currently executing inside a batch. Thread-safe via stack depth. */
 	static bool IsInBatch();
 
+	/** Built-ins that only report status, plus declared commands that opted in with SafeWhilePaused(). */
+	bool IsCommandSafeWhilePaused(const FString& Command) const;
+
 private:
 	// Command implementations
 	FCortexCommandResult HandlePing(const TSharedPtr<FJsonObject>& Params);
@@ -92,6 +97,9 @@ private:
 
 	/** Whether a registered domain command explicitly opts into rollback-enabled batches. */
 	bool IsRollbackSafeCommand(const FString& Command) const;
+
+	/** Declaration of Namespace.SubCommand, or null when the domain or command is not declared. */
+	const FCortexCommandInfo* FindCommandInfo(const FString& Namespace, const FString& SubCommand) const;
 
 	/** Parse a $ref string and extract the resolved FJsonValue. */
 	static bool ParseAndResolveRef(

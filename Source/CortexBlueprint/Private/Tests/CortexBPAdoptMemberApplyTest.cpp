@@ -217,6 +217,48 @@ bool FCortexBPAdoptMemberSameNameTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexBPAdoptMemberTransientReadbackTest,
+	"Cortex.Blueprint.AdoptMember.TransientMemberReadback",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+/** Issue 291: adopting a transient native member has no persisted CDO default to read back. */
+bool FCortexBPAdoptMemberTransientReadbackTest::RunTest(const FString& Parameters)
+{
+	using namespace CortexAdoptTest;
+
+	UBlueprint* Blueprint = MakeBlueprint(TEXT("AdoptTransient"), AActor::StaticClass());
+	if (!TestNotNull(TEXT("Blueprint"), Blueprint))
+	{
+		return false;
+	}
+	FEdGraphPinType ObjectPin = MakePin(UEdGraphSchema_K2::PC_Object);
+	ObjectPin.PinSubCategoryObject = UObject::StaticClass();
+	AddVariable(Blueprint, TEXT("RuntimeRef"), ObjectPin);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	// State A is compiled against AActor; the native parent is handed over without a compile, as the adopt route expects.
+	Blueprint->ParentClass = ACortexBPTransientParent::StaticClass();
+
+	const FCortexCommandResult Result = FCortexBPAdoptMemberOps::Execute(
+		AdoptParams(Blueprint, {Mapping(TEXT("RuntimeRef"), TEXT("RuntimeRef"))}));
+	if (!Result.bSuccess)
+	{
+		AddInfo(Explain(Result));
+	}
+	if (TestTrue(TEXT("Adoption succeeds"), Result.bSuccess) && Result.Data.IsValid())
+	{
+		TestEqual(TEXT("readback matched"), Result.Data->GetStringField(TEXT("readback_status")), FString(TEXT("matched")));
+		TestEqual(TEXT("The variable is reported removed"),
+			KindOf(FindDifference(Result.Data, TEXT("variables"), TEXT("RuntimeRef"))), FString(TEXT("removed")));
+		TestEqual(TEXT("The transient target still moves in the snapshot; the readback tolerates its runtime value"),
+			KindOf(FindDifference(Result.Data, TEXT("cdo"), TEXT("RuntimeRef"))), FString(TEXT("moved")));
+	}
+	TestFalse(TEXT("The Blueprint variable is gone"), HasVariable(Blueprint, TEXT("RuntimeRef")));
+
+	Discard(Blueprint);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FCortexBPAdoptMemberTransferDefaultFalseTest,
 	"Cortex.Blueprint.AdoptMember.TransferDefaultFalse",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -312,6 +354,8 @@ bool FCortexBPAdoptMemberEngineAlreadyAdoptedTest::RunTest(const FString& Parame
 		TestEqual(TEXT("Refusal code"), Refused.ErrorCode, CortexErrorCodes::InvalidOperation);
 		TestTrue(TEXT("Nothing was adopted"), HasVariable(Fixture.Blueprint, TEXT("bPowerOn")) == false);
 	}
+	// Establish a clean baseline so the response's newly-dirtied list is attributable to the adoption.
+	Fixture.Blueprint->GetOutermost()->SetDirtyFlag(false);
 	const FCortexCommandResult Result = FCortexBPAdoptMemberOps::Execute(AdoptParams(Fixture.Blueprint, {PowerMapping}));
 	if (!Result.bSuccess)
 	{
@@ -323,6 +367,25 @@ bool FCortexBPAdoptMemberEngineAlreadyAdoptedTest::RunTest(const FString& Parame
 		const TSharedPtr<FJsonObject> Power = FindMapping(Result, TEXT("bPowerOn"));
 		TestEqual(TEXT("state"), StringOf(Power, TEXT("state")), FString(TEXT("engine_already_adopted")));
 		TestFalse(TEXT("No variable removal is reported for an already adopted member"), FindDifference(Result.Data, TEXT("variables"), TEXT("bPowerOn")).IsValid());
+
+		// The compile and reinstancing dirtied packages even though no carried value changed. The response must
+		// name them so the caller can discard them deliberately instead of leaving them for shutdown.
+		const TArray<TSharedPtr<FJsonValue>>* DirtyPackages = nullptr;
+		if (TestTrue(TEXT("adoption reports the packages it dirtied"),
+			Result.Data->TryGetArrayField(TEXT("dirty_packages"), DirtyPackages) && DirtyPackages != nullptr))
+		{
+			TArray<FString> DirtyNames;
+			for (const TSharedPtr<FJsonValue>& Value : *DirtyPackages)
+			{
+				if (Value.IsValid())
+				{
+					DirtyNames.Add(Value->AsString());
+				}
+			}
+			TestTrue(FString::Printf(TEXT("the adopted Blueprint package is reported dirty (listed: %s)"),
+				*FString::Join(DirtyNames, TEXT(", "))),
+				DirtyNames.Contains(Fixture.Blueprint->GetOutermost()->GetName()));
+		}
 	}
 	TestTrue(TEXT("No node was destroyed"), NodesBefore.Includes(NodeGuids(Fixture.Blueprint)) && NodeGuids(Fixture.Blueprint).Num() == NodesBefore.Num());
 	int32 Count = 0;
@@ -353,6 +416,8 @@ bool FCortexBPAdoptMemberEngineAlreadyAdoptedTest::RunTest(const FString& Parame
 		TestFalse(TEXT("A diverging CDO fails"), Failed.bSuccess);
 		TestEqual(TEXT("READBACK_MISMATCH"), Failed.ErrorCode, CortexErrorCodes::ReadbackMismatch);
 		TestEqual(TEXT("rollback restored"), StringOf(Failed.ErrorDetails, TEXT("rollback_status")), FString(TEXT("restored")));
+		TestTrue(TEXT("a failed apply reports the packages it dirtied"),
+			Failed.ErrorDetails.IsValid() && Failed.ErrorDetails->HasField(TEXT("dirty_packages")));
 		TestTrue(TEXT("Snapshot equal after the rollback"), SnapshotsEqual(Second.Blueprint, SnapshotBefore));
 		Discard(Second.Blueprint);
 	}
@@ -903,5 +968,63 @@ bool FCortexBPAdoptMemberUndoNotRecordedTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("No undo entry was recorded"), GEditor->Trans->GetUndoContext(false).TransactionId, UndoBefore);
 	TestFalse(TEXT("No transaction left open"), GEditor->IsTransactionActive());
 	Discard(Fixture.Blueprint);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCortexBPAdoptClassDefaultReadbackTest,
+	"Cortex.Blueprint.AdoptMember.ClassDefaultReadback",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCortexBPAdoptClassDefaultReadbackTest::RunTest(const FString& Parameters)
+{
+	using namespace CortexAdoptTest;
+	(void)Parameters;
+	ExpectConformanceWarnings(*this);
+
+	UBlueprint* Blueprint = MakeBlueprint(TEXT("AdoptClassReadback"), AActor::StaticClass());
+	if (!TestNotNull(TEXT("Fixture"), Blueprint))
+	{
+		return false;
+	}
+	FEdGraphPinType ClassType;
+	ClassType.PinCategory = UEdGraphSchema_K2::PC_Class;
+	ClassType.PinSubCategoryObject = AActor::StaticClass();
+	FBlueprintEditorUtils::AddMemberVariable(Blueprint, TEXT("SpawnClass"), ClassType);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+
+	// The native parent now declares the same property: the next compile is the engine's own conformance.
+	Blueprint->ParentClass = ACortexBPAdoptParent::StaticClass();
+	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	if (!TestFalse(TEXT("The engine removed SpawnClass from NewVariables"), HasVariable(Blueprint, TEXT("SpawnClass"))))
+	{
+		Discard(Blueprint);
+		return false;
+	}
+
+	TSharedRef<FJsonObject> ClassMapping = Mapping(TEXT("SpawnClass"), TEXT("SpawnClass"));
+	ClassMapping->SetStringField(TEXT("default"), AActor::StaticClass()->GetPathName());
+	const FCortexCommandResult Result = FCortexBPAdoptMemberOps::Execute(AdoptParams(Blueprint, {ClassMapping}));
+	if (!Result.bSuccess)
+	{
+		AddInfo(Explain(Result));
+	}
+	TestTrue(TEXT("Adoption succeeds"), Result.bSuccess);
+	if (Result.bSuccess && Result.Data.IsValid())
+	{
+		TestEqual(TEXT("readback matched"), Result.Data->GetStringField(TEXT("readback_status")), FString(TEXT("matched")));
+		const TSharedPtr<FJsonObject> MappingJson = FindMapping(Result, TEXT("SpawnClass"));
+		TestEqual(TEXT("state"), StringOf(MappingJson, TEXT("state")), FString(TEXT("engine_already_adopted")));
+	}
+	if (const ACortexBPAdoptParent* Defaults = Blueprint->GeneratedClass != nullptr
+		? Cast<ACortexBPAdoptParent>(Blueprint->GeneratedClass->GetDefaultObject()) : nullptr)
+	{
+		TestEqual(TEXT("The class default is the matching native class"), Defaults->SpawnClass.Get(), AActor::StaticClass());
+	}
+	else
+	{
+		TestTrue(TEXT("The compiled CDO is the native parent"), false);
+	}
+	Discard(Blueprint);
 	return true;
 }

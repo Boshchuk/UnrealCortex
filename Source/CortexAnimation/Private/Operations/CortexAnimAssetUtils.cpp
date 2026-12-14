@@ -9,8 +9,10 @@
 #include "CortexAssetFingerprint.h"
 #include "CortexBatchMutation.h"
 #include "CortexCommandRouter.h"
+#include "CortexEditorUtils.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Engine/Blueprint.h"
 #include "Misc/PackageName.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
@@ -261,7 +263,15 @@ bool FCortexAnimAssetUtils::ResolveRequiredAsset(
 		return false;
 	}
 
-	const FString PackageName = FPackageName::ObjectPathToPackageName(OutResolved.RequestedPath);
+	// A Blueprint asset path that does not resolve is BLUEPRINT_NOT_FOUND; every other asset type keeps
+	// the generic ASSET_NOT_FOUND.
+	const FString NotFoundCode = TIsDerivedFrom<AssetT, UBlueprint>::IsDerived
+		? CortexErrorCodes::BlueprintNotFound
+		: CortexErrorCodes::AssetNotFound;
+
+	// Package path, asset object path and generated class path of the same asset are accepted.
+	const FString ResolvedPath = FCortexEditorUtils::ResolveAssetObjectPath(OutResolved.RequestedPath);
+	const FString PackageName = FPackageName::ObjectPathToPackageName(ResolvedPath);
 	if (!FPackageName::IsValidLongPackageName(PackageName))
 	{
 		OutError = FCortexCommandRouter::Error(
@@ -288,9 +298,9 @@ bool FCortexAnimAssetUtils::ResolveRequiredAsset(
 	}
 
 	FAssetData AssetData;
-	if (HasObjectSuffix(OutResolved.RequestedPath))
+	if (HasObjectSuffix(ResolvedPath))
 	{
-		AssetData = AssetRegistry->GetAssetByObjectPath(FSoftObjectPath(OutResolved.RequestedPath));
+		AssetData = AssetRegistry->GetAssetByObjectPath(FSoftObjectPath(ResolvedPath));
 	}
 	else
 	{
@@ -305,7 +315,7 @@ bool FCortexAnimAssetUtils::ResolveRequiredAsset(
 	if (!AssetData.IsValid())
 	{
 		OutError = FCortexCommandRouter::Error(
-			CortexErrorCodes::AssetNotFound,
+			NotFoundCode,
 			FString::Printf(TEXT("Asset not found: %s"), *OutResolved.RequestedPath),
 			MakeErrorDetails(TEXT("asset_path"), OutResolved.RequestedPath, ExpectedType, TEXT("")));
 		return false;
@@ -326,7 +336,7 @@ bool FCortexAnimAssetUtils::ResolveRequiredAsset(
 		if (!FPackageName::DoesPackageExist(PackageName))
 		{
 			OutError = FCortexCommandRouter::Error(
-				CortexErrorCodes::AssetNotFound,
+				NotFoundCode,
 				FString::Printf(TEXT("Asset not found: %s"), *OutResolved.RequestedPath),
 				MakeErrorDetails(TEXT("asset_path"), OutResolved.RequestedPath, ExpectedType, TEXT("")));
 			return false;

@@ -4,55 +4,55 @@ import json
 import logging
 import re
 from typing import Any
+from cortex_mcp.material_expressions import resolve_expression_class
 from cortex_mcp.verification import VERIFICATION_TIMEOUT
 from cortex_mcp.verification.material import verify_material
 from cortex_mcp.tcp_client import UEConnection
+from cortex_mcp.tool_output import (
+    CONNECTION_ERROR_CODE,
+    batch_step_warnings,
+    canonical_failure,
+    failed_step_code,
+    static_dry_run_failure,
+    static_dry_run_payload,
+    undo_contract,
+)
 
 logger = logging.getLogger(__name__)
 
-# Short class name → full UE class name
-_CLASS_MAP = {
-    "TextureCoordinate": "MaterialExpressionTextureCoordinate",
-    "TextureSample": "MaterialExpressionTextureSample",
-    "TextureObject": "MaterialExpressionTextureObject",
-    "ScalarParameter": "MaterialExpressionScalarParameter",
-    "VectorParameter": "MaterialExpressionVectorParameter",
-    "TextureParameter": "MaterialExpressionTextureSampleParameter2D",
-    "StaticSwitchParameter": "MaterialExpressionStaticSwitchParameter",
-    "StaticBoolParameter": "MaterialExpressionStaticBoolParameter",
-    "Constant": "MaterialExpressionConstant",
-    "Constant2Vector": "MaterialExpressionConstant2Vector",
-    "Constant3Vector": "MaterialExpressionConstant3Vector",
-    "Constant4Vector": "MaterialExpressionConstant4Vector",
-    "Multiply": "MaterialExpressionMultiply",
-    "Add": "MaterialExpressionAdd",
-    "Subtract": "MaterialExpressionSubtract",
-    "Divide": "MaterialExpressionDivide",
-    "Lerp": "MaterialExpressionLinearInterpolate",
-    "Power": "MaterialExpressionPower",
-    "Clamp": "MaterialExpressionClamp",
-    "OneMinus": "MaterialExpressionOneMinus",
-    "Abs": "MaterialExpressionAbs",
-    "Sine": "MaterialExpressionSine",
-    "Cosine": "MaterialExpressionCosine",
-    "Floor": "MaterialExpressionFloor",
-    "Ceil": "MaterialExpressionCeil",
-    "Frac": "MaterialExpressionFrac",
-    "Fresnel": "MaterialExpressionFresnel",
-    "Panner": "MaterialExpressionPanner",
-    "Time": "MaterialExpressionTime",
-    "WorldPosition": "MaterialExpressionWorldPosition",
-    "VertexColor": "MaterialExpressionVertexColor",
-    "ComponentMask": "MaterialExpressionComponentMask",
-    "AppendVector": "MaterialExpressionAppendVector",
-    "DesaturationFunction": "MaterialExpressionDesaturation",
-    "Desaturation": "MaterialExpressionDesaturation",
-    "Noise": "MaterialExpressionNoise",
-    "DotProduct": "MaterialExpressionDotProduct",
-    "CrossProduct": "MaterialExpressionCrossProduct",
-    "Normalize": "MaterialExpressionNormalize",
-    "If": "MaterialExpressionIf",
-}
+# A synchronous shader compile blocks the editor until the shader compiler answers; a cold pass can
+# exceed the default socket window, so compose uses the same long window as material_cmd("compile").
+COMPILE_TIMEOUT = 1800.0
+
+
+def _apply_compile_result(connection, asset_path, response):
+    """Compile the composed asset and merge compile_status into an applied-success response.
+
+    A shader failure or an unanswered compile must not turn the compose into a failure: the asset
+    was authored successfully. Native refusals raise UECommandError and transport problems raise
+    ConnectionError, so both are reported as compile_error while shader_errors stay compiler
+    diagnostics.
+    """
+    try:
+        compile_result = connection.send_command(
+            "material.compile", {"asset_path": asset_path}, timeout=COMPILE_TIMEOUT
+        )
+    except Exception as exc:  # UECommandError, UECommandTimeoutError, ConnectionError, OSError
+        response["compile_status"] = "failed"
+        response["compile_error"] = str(exc)
+        return
+
+    data = compile_result.get("data", compile_result) if isinstance(compile_result, dict) else {}
+    if isinstance(data, dict) and data.get("compile_status") == "compiled":
+        response["compile_status"] = "compiled"
+        return
+
+    response["compile_status"] = "failed"
+    errors = data.get("shader_errors") if isinstance(data, dict) else None
+    if errors:
+        response["shader_errors"] = [str(error) for error in errors]
+    else:
+        response["compile_error"] = "material.compile did not report a compiled shader map"
 
 
 # Known pin names for common expression types.
@@ -118,18 +118,6 @@ def _to_snake_case(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-def _resolve_class_name(short_name: str) -> str:
-    """Resolve short class name to full UE class name."""
-    if short_name in _CLASS_MAP:
-        return _CLASS_MAP[short_name]
-    # If it already looks like a full name, pass through
-    if short_name.startswith("MaterialExpression"):
-        return short_name
-    # Try with prefix
-    prefixed = f"MaterialExpression{short_name}"
-    return prefixed
-
-
 def _contains_ref_syntax(value):
     """Check if value or any nested element contains $steps[ syntax."""
     if isinstance(value, str):
@@ -141,11 +129,41 @@ def _contains_ref_syntax(value):
     return False
 
 
+def _validate_parameter_value(parameter_name, parameter_type, value):
+    """Reject value shapes the native set_parameters command refuses."""
+    if parameter_type == "scalar":
+        if not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Scalar value must be a number for parameter '{parameter_name}'"
+            )
+    elif parameter_type == "vector":
+        if not _is_vector_value(value):
+            raise ValueError(
+                f"Vector value must be [R, G, B, A] or {{R,G,B,A}} "
+                f"for parameter '{parameter_name}'"
+            )
+    elif parameter_type == "texture":
+        if not isinstance(value, str):
+            raise ValueError(
+                f"Texture value must be an asset path string for parameter '{parameter_name}'"
+            )
+
+
+def _is_vector_value(value):
+    if isinstance(value, list):
+        return len(value) == 4 and all(
+            isinstance(component, (int, float)) for component in value
+        )
+    if isinstance(value, dict):
+        return all(isinstance(value.get(key), (int, float)) for key in ("R", "G", "B", "A"))
+    return False
+
+
 def _validate_spec(name, path, nodes, connections, material_properties=None, instances=None):
     """Validate the material graph spec. Raises ValueError on invalid spec."""
-    if not name:
+    if not isinstance(name, str) or not name:
         raise ValueError("Missing required field: name")
-    if not path:
+    if not isinstance(path, str) or not path:
         raise ValueError("Missing required field: path")
     if material_properties is not None and not isinstance(material_properties, dict):
         raise ValueError("material_properties must be a dict")
@@ -154,10 +172,21 @@ def _validate_spec(name, path, nodes, connections, material_properties=None, ins
     if not isinstance(connections, list):
         raise ValueError("connections must be an array")
 
+    for i, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            raise ValueError(f"Node {i} must be an object")
+        node_class = node.get("class")
+        if not isinstance(node_class, str) or not node_class.strip():
+            raise ValueError(f"Node {i} missing 'class'")
+        if "name" in node and not isinstance(node["name"], str):
+            raise ValueError(f"Node {i} 'name' must be a string")
+        if "params" in node and not isinstance(node["params"], dict):
+            raise ValueError(f"Node {i} 'params' must be an object")
+
     # Node name uniqueness with normalization
     node_names = []
     for i, node in enumerate(nodes):
-        n = node.get("name", "").strip()
+        n = (node.get("name") or "").strip()
         if not n:
             n = f"Node_{i}"
             node["name"] = n  # Normalize in-place
@@ -179,8 +208,12 @@ def _validate_spec(name, path, nodes, connections, material_properties=None, ins
 
     # Connection validation
     for conn in connections:
+        if not isinstance(conn, dict):
+            raise ValueError("Connection must be an object")
         if "from" not in conn or "to" not in conn:
             raise ValueError("Connection missing 'from' or 'to' field")
+        if not isinstance(conn["from"], str) or not isinstance(conn["to"], str):
+            raise ValueError("Connection 'from' and 'to' must be strings")
 
         src_parts = conn["from"].split(".", 1)
         tgt_parts = conn["to"].split(".", 1)
@@ -258,6 +291,8 @@ def _validate_spec(name, path, nodes, connections, material_properties=None, ins
                 raise ValueError(f"Instance {i} missing 'name'")
 
             inst_name = inst["name"]
+            if not isinstance(inst_name, str):
+                raise ValueError(f"Instance {i} 'name' must be a string")
             if inst_name in instance_names:
                 raise ValueError(f"Duplicate instance name: '{inst_name}'")
             instance_names.add(inst_name)
@@ -285,6 +320,7 @@ def _validate_spec(name, path, nodes, connections, material_properties=None, ins
                         f"node class '{node_class}'. Use create_material_instance "
                         f"with explicit types instead."
                     )
+                _validate_parameter_value(param_name, inferred_type, params[param_name])
 
 
 _VALID_PARAM_TYPES = {"scalar", "vector", "texture"}
@@ -310,11 +346,11 @@ def _infer_param_type(node_class):
 
 def _validate_instance_spec(name, path, parent, parameters):
     """Validate the material instance spec. Raises ValueError on invalid spec."""
-    if not name:
+    if not isinstance(name, str) or not name:
         raise ValueError("Missing required field: name")
-    if not path:
+    if not isinstance(path, str) or not path:
         raise ValueError("Missing required field: path")
-    if not parent:
+    if not isinstance(parent, str) or not parent:
         raise ValueError("Missing required field: parent")
     if not isinstance(parameters, list):
         raise ValueError("parameters must be a list")
@@ -337,6 +373,50 @@ def _validate_instance_spec(name, path, parent, parameters):
         if param["name"] in seen_names:
             raise ValueError(f"Duplicate parameter name: '{param['name']}'")
         seen_names.add(param["name"])
+        _validate_parameter_value(param["name"], param["type"], param["value"])
+
+
+def _planned_material(name, path, nodes, connections, material_properties=None, instances=None):
+    """Describe the assets and operations a real material_compose call would execute."""
+    directory = path.rstrip("/")
+    planned = {
+        "create": [f"{directory}/{name}"],
+        "nodes": [
+            {
+                "class": resolve_expression_class(node["class"]),
+                "name": node.get("name", f"Node_{i}"),
+                "params": node.get("params") or {},
+            }
+            for i, node in enumerate(nodes)
+        ],
+        "connections": [{"from": conn["from"], "to": conn["to"]} for conn in connections],
+    }
+    if material_properties:
+        planned["material_properties"] = material_properties
+    if instances:
+        instance_plans = []
+        for inst in instances:
+            instance_directory = inst.get("path", path).rstrip("/")
+            instance_path = f"{instance_directory}/{inst['name']}"
+            planned["create"].append(instance_path)
+            instance_plans.append(
+                {
+                    "name": inst["name"],
+                    "asset_path": instance_path,
+                    "parameters": inst.get("parameters") or {},
+                }
+            )
+        planned["instances"] = instance_plans
+    return planned
+
+
+def _planned_instance(name, path, parent, parameters):
+    """Describe the asset and overrides a real material_instance_compose call would create."""
+    return {
+        "create": [f"{path.rstrip('/')}/{name}"],
+        "parent": parent,
+        "parameters": [dict(param) for param in parameters],
+    }
 
 
 def _build_batch_commands(name, path, nodes, connections, material_properties=None, instances=None):
@@ -370,7 +450,7 @@ def _build_batch_commands(name, path, nodes, connections, material_properties=No
     # Steps P+1..N: add nodes
     for i, node in enumerate(nodes):
         node_name = node.get("name", f"Node_{i}")
-        expression_class = _resolve_class_name(node["class"])
+        expression_class = resolve_expression_class(node["class"])
 
         add_params = {
             "asset_path": "$steps[0].data.asset_path",
@@ -469,6 +549,13 @@ def _build_batch_commands(name, path, nodes, connections, material_properties=No
             )
             commands.extend(inst_commands)
 
+    # Layout is part of the compose transaction: a separate call would be a second undo entry.
+    # It is last so a layout-only failure cannot fail any later compose step.
+    commands.append({
+        "command": "material.auto_layout",
+        "params": {"asset_path": "$steps[0].data.asset_path"},
+    })
+
     return commands
 
 
@@ -530,6 +617,8 @@ def register_material_composite_tools(mcp, connection: UEConnection):
         connections: list[dict],
         material_properties: dict | None = None,
         instances: list[dict] | None = None,
+        dry_run: bool = False,
+        compile: bool = False,
     ) -> str:
         """Create a material with expression nodes and connections in a single operation.
 
@@ -537,8 +626,8 @@ def register_material_composite_tools(mcp, connection: UEConnection):
         properties, and wires connections between them. All operations execute atomically
         via batch - if any step fails, execution stops and returns what completed.
 
-        Use this instead of calling create_material + add_material_node + connect_material_nodes
-        individually when building a material graph from scratch.
+        Use this instead of chaining material_cmd calls when building a material graph
+        from scratch.
 
         Args:
             name: Material name (should start with M_)
@@ -550,27 +639,20 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                     Power, Clamp, OneMinus, Fresnel, Panner, Time, WorldPosition
                 - name: Unique identifier for referencing in connections
                 - params: Optional dict of node properties (e.g., {"UTiling": 2.0},
-                          {"Texture": "/Game/T_Wood_D"}, {"ParameterName": "Roughness"})
+                          {"Texture": "/Game/T_Wood_D"}, {"ParameterName": "Roughness"}).
+                          Numeric struct properties also accept Unreal text form:
+                          {"Constant": "(R=0.8,G=0.2,B=0.1,A=1)"}
             connections: Array of connection specs using "NodeName.PinName" format:
                 - from: Source "NodeName.OutputPin" (e.g., "MyParam.0", "Diffuse.RGBA")
                 - to: Target "NodeName.InputPin" or "Material.InputName"
-
-                Output pin conventions (source_output):
-                    Most nodes have a single output — use "0" (e.g., "Time.0", "Multiply.0")
-                    Texture nodes have named outputs: "RGBA", "RGB", "R", "G", "B", "A"
-
-                Input pin conventions (target_input):
-                    Math ops (Multiply, Add, Subtract, Divide): "A", "B"
-                    Single-input ops (Sine, Cosine, Abs, OneMinus, Floor, Ceil, Frac): "Input"
-                    Lerp/LinearInterpolate: "A", "B", "Alpha"
-                    Clamp: "Input", "Min", "Max"
-                    Power: "Base", "Exp"
-                    TextureSample: "UVs", "Tex"
-                    Panner: "Coordinate", "Time", "Speed"
-                    Fresnel: "ExponentIn", "BaseReflectFractionIn", "Normal"
-
-                Material result inputs: BaseColor, Normal, Metallic, Roughness,
-                    Specular, EmissiveColor, Opacity, OpacityMask, WorldPositionOffset
+                Most nodes have a single output — use "0" (e.g., "Time.0", "Multiply.0");
+                texture nodes have named outputs "RGBA", "RGB", "R", "G", "B", "A".
+                Inputs: math ops "A"/"B"; single-input ops "Input"; Lerp "A"/"B"/"Alpha";
+                Clamp "Input"/"Min"/"Max"; Power "Base"/"Exp"; TextureSample "UVs"/"Tex";
+                Panner "Coordinate"/"Time"/"Speed"; Fresnel "ExponentIn"/
+                "BaseReflectFractionIn"/"Normal".
+                Material result inputs: BaseColor, Normal, Metallic, Roughness, Specular,
+                EmissiveColor, Opacity, OpacityMask, WorldPositionOffset.
             material_properties: Optional dict of material-level properties to set.
                 Keys are property names, values are the property values.
                 Applied after material creation, before adding nodes.
@@ -581,25 +663,25 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                 - path: Optional directory path (defaults to material path).
                 - parameters: Dict of overrides {ParamName: value}. Parameter types are
                   inferred from the material parameter node classes.
+            dry_run: Static validation only: returns the planned create/nodes/connections
+                list without editing anything or returning verification.
+            compile: Compile shaders now; compile_status reports compiled/failed (default deferred).
 
         Returns:
-            JSON with asset_path, node_count, connection_count, timing.
+            JSON with asset_path, node_count, connection_count, timing and compile_status.
             On failure: summary, asset_path, completed_steps, failed_step, total_steps.
 
         Example:
-            create_material_graph(
+            material_compose(
                 name="M_WoodFloor",
                 path="/Game/Materials/",
                 nodes=[
                     {"class": "TextureCoordinate", "name": "UV", "params": {"UTiling": 2.0, "VTiling": 2.0}},
                     {"class": "TextureSample", "name": "Diffuse", "params": {"Texture": "/Game/T_Wood_D"}},
-                    {"class": "TextureSample", "name": "Normal", "params": {"Texture": "/Game/T_Wood_N"}},
                 ],
                 connections=[
                     {"from": "UV.UV", "to": "Diffuse.UVs"},
-                    {"from": "UV.UV", "to": "Normal.UVs"},
                     {"from": "Diffuse.RGBA", "to": "Material.BaseColor"},
-                    {"from": "Normal.RGBA", "to": "Material.Normal"},
                 ]
             )
         """
@@ -607,30 +689,34 @@ def register_material_composite_tools(mcp, connection: UEConnection):
         try:
             _validate_spec(name, path, nodes, connections, material_properties, instances)
         except ValueError as e:
-            return json.dumps({
-                "success": False,
-                "error": f"Invalid spec: {e}",
-            })
+            message = f"Invalid spec: {e}"
+            if dry_run:
+                return json.dumps(static_dry_run_failure(message))
+            return json.dumps(canonical_failure("INVALID_FIELD", message))
 
         # 2. Build batch commands
         commands = _build_batch_commands(name, path, nodes, connections, material_properties, instances)
         total_steps = len(commands)
+        if dry_run:
+            planned = _planned_material(
+                name, path, nodes, connections, material_properties, instances
+            )
+            return json.dumps(static_dry_run_payload(planned, total_steps), indent=2)
 
         # 3. Send batch with stop_on_error
         # Timeout scaling: ~0.5s per add_node, ~1s per set_property, ~0.3s per connect
         # Conservative 2s average per command with 60s minimum for small graphs
+        label = f'Cortex: Compose Material "{name}"'
         timeout = max(60, len(commands) * 2)
         try:
             batch_result = connection.send_command("batch", {
                 "stop_on_error": True,
+                "label": label,
                 "commands": commands,
             }, timeout=timeout)
-        except RuntimeError as e:
-            # Batch itself failed (e.g., limit exceeded)
-            return json.dumps({"success": False, "error": str(e)})
         except (ConnectionError, TimeoutError, OSError) as e:
             # Connection lost or timeout exceeded
-            return json.dumps({"success": False, "error": f"Connection error: {e}"})
+            return json.dumps(canonical_failure(CONNECTION_ERROR_CODE, str(e)))
 
         batch_data = batch_result.get("data", {})
         results = batch_data.get("results", [])
@@ -648,6 +734,17 @@ def register_material_composite_tools(mcp, connection: UEConnection):
             else:
                 failed_step = entry
                 break
+
+        # A layout-only failure keeps the composed asset and graph: today's separate call was
+        # a warning, and the layout step is last in the batch.
+        auto_layout_failure = None
+        if (
+            failed_step is not None
+            and failed_step.get("index") == total_steps - 1
+            and failed_step.get("command") == "material.auto_layout"
+        ):
+            auto_layout_failure = failed_step
+            failed_step = None
 
         # 5. Handle failure
         if failed_step is not None:
@@ -684,38 +781,38 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                         f"Manually delete partial asset at {path}" for path in failed_paths
                     ]
 
-            response = {
-                "success": False,
-                "summary": f"Step {failed_step['index']} of {total_steps} failed: "
-                           f"{failed_step.get('command', '?')} - "
-                           f"{failed_step.get('error_message', 'Unknown error')}",
-                "asset_path": asset_path,
-                "completed_steps": completed_count,
-                "failed_step": {
-                    "index": failed_step["index"],
-                    "command": failed_step.get("command", ""),
-                    "error": failed_step.get("error_message", ""),
+            summary = (
+                f"Step {failed_step['index']} of {total_steps} failed: "
+                f"{failed_step.get('command', '?')} - "
+                f"{failed_step.get('error_message', 'Unknown error')}"
+            )
+            response = canonical_failure(
+                failed_step_code(failed_step),
+                summary,
+                {
+                    "summary": summary,
+                    "asset_path": asset_path,
+                    "completed_steps": completed_count,
+                    "failed_step": {
+                        "index": failed_step["index"],
+                        "command": failed_step.get("command", ""),
+                        "error": failed_step.get("error_message", ""),
+                    },
+                    "total_steps": total_steps,
                 },
-                "total_steps": total_steps,
-            }
+            )
             if recovery_action:
                 response["recovery_action"] = recovery_action
             return json.dumps(response, indent=2)
 
-        # 6. Success — call auto_layout as separate post-batch call
-        warnings = []
-        if asset_path:
-            try:
-                connection.send_command("material.auto_layout", {
-                    "asset_path": asset_path,
-                })
-            except Exception as e:
-                logger.warning(f"auto_layout failed for {asset_path}: {e}", exc_info=True)
-                warnings.append({
-                    "step": "auto_layout",
-                    "error": str(e),
-                    "impact": "Node positions may need manual adjustment in editor"
-                })
+        # 6. Success — layout ran as the last batch step; report a layout-only failure as a warning.
+        warnings = batch_step_warnings(results)
+        if auto_layout_failure is not None:
+            warnings.append({
+                "step": "auto_layout",
+                "error": auto_layout_failure.get("error_message", "Unknown error"),
+                "impact": "Node positions may need manual adjustment in editor",
+            })
 
         # Count operations by type
         node_count = sum(1 for c in commands if c["command"] == "material.add_node")
@@ -740,6 +837,15 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                 "connect": connect_count,
                 "auto_layout": 1,
             },
+            "undo": undo_contract(
+                label,
+                asset_creation_covered=False,
+                note=(
+                    "One undo reverts this call's graph edits. The material asset itself is not "
+                    "removed by undo (asset creation is not transactional); assets already saved "
+                    "to disk are not rolled back."
+                ),
+            ),
         }
 
         if instances:
@@ -809,6 +915,11 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                 "error": f"Verification readback failed: {exc}",
             }
 
+        if compile:
+            _apply_compile_result(connection, asset_path, response)
+        else:
+            response["compile_status"] = "deferred"
+
         if warnings:
             response["warnings"] = warnings
 
@@ -820,6 +931,8 @@ def register_material_composite_tools(mcp, connection: UEConnection):
         path: str,
         parent: str,
         parameters: list[dict] | None = None,
+        dry_run: bool = False,
+        compile: bool = False,
     ) -> str:
         """Create a material instance with parameter overrides in a single operation.
 
@@ -830,11 +943,17 @@ def register_material_composite_tools(mcp, connection: UEConnection):
         Args:
             name: Instance name.
             path: Directory path.
-            parent: Parent material asset path.
+            parent: Parent material or material instance asset path (UMaterial or UMaterialInstanceConstant).
             parameters: Optional array of parameter overrides with {name,type,value}.
+            dry_run: Static validation only: returns the planned create/parent/parameters
+                list without creating or verifying anything.
+            compile: Synchronously compile the created instance's shaders for the editor's
+                active platform and quality before returning. Default false keeps the fast
+                authoring path; the response still says compile_status="deferred".
 
         Returns:
-            JSON result including asset_path, parent_material, and parameter_count.
+            JSON result including asset_path, parent_material, parameter_count, and
+            compile_status ("deferred" unless compile=True).
             On failure returns error summary and failed step info.
         """
         params = parameters or []
@@ -842,27 +961,33 @@ def register_material_composite_tools(mcp, connection: UEConnection):
         try:
             _validate_instance_spec(name, path, parent, params)
         except ValueError as e:
-            return json.dumps({"success": False, "error": f"Invalid spec: {e}"})
+            message = f"Invalid spec: {e}"
+            if dry_run:
+                return json.dumps(static_dry_run_failure(message))
+            return json.dumps(canonical_failure("INVALID_FIELD", message))
 
         commands = _build_instance_batch_commands(name, path, parent, params)
         total_steps = len(commands)
+        if dry_run:
+            planned = _planned_instance(name, path, parent, params)
+            return json.dumps(static_dry_run_payload(planned, total_steps), indent=2)
+        label = f'Cortex: Compose Material Instance "{name}"'
         timeout = max(30, total_steps * 2)
 
         try:
             batch_result = connection.send_command("batch", {
                 "stop_on_error": True,
+                "label": label,
                 "commands": commands,
             }, timeout=timeout)
-        except RuntimeError as e:
-            return json.dumps({"success": False, "error": str(e)})
         except (ConnectionError, TimeoutError, OSError) as e:
-            return json.dumps({"success": False, "error": f"Connection error: {e}"})
+            return json.dumps(canonical_failure(CONNECTION_ERROR_CODE, str(e)))
 
         if not batch_result.get("success", False):
-            return json.dumps({
-                "success": False,
-                "error": batch_result.get("error", "Batch execution failed"),
-            })
+            return json.dumps(canonical_failure(
+                failed_step_code(batch_result),
+                str(batch_result.get("error") or batch_result.get("_message") or "Batch execution failed"),
+            ))
 
         batch_data = batch_result.get("data", {})
         results = batch_data.get("results", [])
@@ -896,21 +1021,27 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                         "user_action_required": f"Manually delete partial instance at {asset_path}",
                     }
 
-            response = {
-                "success": False,
-                "summary": f"Step {failed_step['index']} of {total_steps} failed: "
-                           f"{failed_step.get('command', '?')} - "
-                           f"{failed_step.get('error_message', 'Unknown error')}",
-                "asset_path": asset_path,
-                "parent_material": parent,
-                "completed_steps": completed_count,
-                "failed_step": {
-                    "index": failed_step["index"],
-                    "command": failed_step.get("command", ""),
-                    "error": failed_step.get("error_message", ""),
+            summary = (
+                f"Step {failed_step['index']} of {total_steps} failed: "
+                f"{failed_step.get('command', '?')} - "
+                f"{failed_step.get('error_message', 'Unknown error')}"
+            )
+            response = canonical_failure(
+                failed_step_code(failed_step),
+                summary,
+                {
+                    "summary": summary,
+                    "asset_path": asset_path,
+                    "parent_material": parent,
+                    "completed_steps": completed_count,
+                    "failed_step": {
+                        "index": failed_step["index"],
+                        "command": failed_step.get("command", ""),
+                        "error": failed_step.get("error_message", ""),
+                    },
+                    "total_steps": total_steps,
                 },
-                "total_steps": total_steps,
-            }
+            )
             if recovery_action:
                 response["recovery_action"] = recovery_action
             return json.dumps(response, indent=2)
@@ -922,7 +1053,19 @@ def register_material_composite_tools(mcp, connection: UEConnection):
             "parameter_count": len(params),
             "total_steps": total_steps,
             "total_timing_ms": batch_data.get("total_timing_ms", 0),
+            "undo": undo_contract(
+                label,
+                asset_creation_covered=False,
+                note=(
+                    "One undo reverts this call's parameter overrides. The instance asset itself "
+                    "is not removed by undo (asset creation is not transactional); assets already "
+                    "saved to disk are not rolled back."
+                ),
+            ),
         }
+        warnings = batch_step_warnings(results)
+        if warnings:
+            response["warnings"] = warnings
 
         try:
             instance_data = connection.send_command(
@@ -947,5 +1090,10 @@ def register_material_composite_tools(mcp, connection: UEConnection):
                 "error_code": "READBACK_FAILED",
                 "error": f"Verification readback failed: {exc}",
             }
+
+        if compile:
+            _apply_compile_result(connection, asset_path, response)
+        else:
+            response["compile_status"] = "deferred"
 
         return json.dumps(response, indent=2)

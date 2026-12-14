@@ -5,8 +5,6 @@
       "params": [
         "asset_path",
         "name",
-        "is_pure",
-        "access",
         "inputs",
         "outputs"
       ]
@@ -318,7 +316,8 @@
       "params": [
         "operations",
         "stop_on_error",
-        "save"
+        "save",
+        "dry_run"
       ]
     },
     "material_compose": {
@@ -329,7 +328,8 @@
         "nodes",
         "connections",
         "material_properties",
-        "instances"
+        "instances",
+        "dry_run"
       ]
     },
     "material_instance_compose": {
@@ -338,7 +338,8 @@
         "name",
         "path",
         "parent",
-        "parameters"
+        "parameters",
+        "dry_run"
       ]
     },
     "scenario_compose": {
@@ -372,7 +373,8 @@
         "name",
         "path",
         "widgets",
-        "animations"
+        "animations",
+        "dry_run"
       ]
     }
   },
@@ -687,7 +689,8 @@
     "editor_restart": {
       "file": "cortex_mcp/tools/standalone/editor.py",
       "params": [
-        "timeout"
+        "timeout",
+        "force"
       ]
     },
     "execute_console_command": {
@@ -727,7 +730,8 @@
         "until_cursor",
         "limit",
         "count_only",
-        "category"
+        "category",
+        "contains"
       ]
     },
     "get_viewport_info": {
@@ -753,7 +757,8 @@
     "restart_editor": {
       "file": "tools/editor/composites.py",
       "params": [
-        "timeout"
+        "timeout",
+        "force"
       ]
     },
     "restart_pie": {
@@ -813,9 +818,7 @@
     "start_pie_session": {
       "file": "tools/editor/composites.py",
       "params": [
-        "mode",
-        "map",
-        "game_mode"
+        "mode"
       ]
     },
     "stop_pie": {
@@ -1063,7 +1066,8 @@
       "params": [
         "operations",
         "stop_on_error",
-        "save"
+        "save",
+        "dry_run"
       ]
     },
     "list_actor_classes": {
@@ -1201,6 +1205,7 @@
         "scale",
         "label",
         "folder",
+        "level",
         "mesh",
         "material"
       ]
@@ -1287,7 +1292,8 @@
         "nodes",
         "connections",
         "material_properties",
-        "instances"
+        "instances",
+        "dry_run"
       ]
     },
     "create_material_instance": {
@@ -1296,7 +1302,8 @@
         "name",
         "path",
         "parent",
-        "parameters"
+        "parameters",
+        "dry_run"
       ]
     },
     "delete_instance": {
@@ -1522,6 +1529,7 @@
       "params": [
         "asset_path",
         "parameter_name",
+        "name",
         "parameter_type",
         "value"
       ]
@@ -1592,8 +1600,7 @@
       "params": [
         "action",
         "wait",
-        "assertion",
-        "screenshot_name"
+        "assertion"
       ]
     },
     "run_scenario_inline": {
@@ -1630,8 +1637,7 @@
       "params": [
         "action",
         "wait",
-        "assertion",
-        "screenshot_name"
+        "assertion"
       ]
     },
     "wait_for_condition": {
@@ -1771,7 +1777,9 @@
         "widget_class",
         "name",
         "parent_name",
-        "slot_index"
+        "parent",
+        "slot_index",
+        "slot"
       ]
     },
     "create_widget_screen": {
@@ -1780,7 +1788,8 @@
         "name",
         "path",
         "widgets",
-        "animations"
+        "animations",
+        "dry_run"
       ]
     }
   }

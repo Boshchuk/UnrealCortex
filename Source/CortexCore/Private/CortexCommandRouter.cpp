@@ -6,6 +6,7 @@
 #include "CortexEngineCompat.h"
 #include "CortexFileUtils.h"
 #include "ICortexDomainHandler.h"
+#include "CortexCommandContract.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/App.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -129,12 +130,7 @@ TSharedPtr<FJsonObject> BuildCapabilitiesData(const TArray<FCortexRegisteredDoma
 
 				for (const FCortexParamInfo& ParamInfo : CmdInfo.Params)
 				{
-					TSharedPtr<FJsonObject> ParamObj = MakeShared<FJsonObject>();
-					ParamObj->SetStringField(TEXT("name"), ParamInfo.Name);
-					ParamObj->SetStringField(TEXT("type"), ParamInfo.Type);
-					ParamObj->SetBoolField(TEXT("required"), ParamInfo.bRequired);
-					ParamObj->SetStringField(TEXT("description"), ParamInfo.Description);
-					ParamsArray.Add(MakeShared<FJsonValueObject>(ParamObj));
+					ParamsArray.Add(MakeShared<FJsonValueObject>(CmdInfo.BuildParamJson(ParamInfo)));
 				}
 
 				CmdObj->SetArrayField(TEXT("params"), ParamsArray);
@@ -321,22 +317,38 @@ bool FCortexCommandRouter::IsRollbackSafeCommand(const FString& Command) const
 		return false;
 	}
 
-	for (const FCortexRegisteredDomain& Domain : RegisteredDomains)
+	const FCortexCommandInfo* Info = FindCommandInfo(Namespace, DomainCommand);
+	return Info != nullptr && Info->bRollbackSafe;
+}
+
+bool FCortexCommandRouter::IsCommandSafeWhilePaused(const FString& Command) const
+{
+	if (Command == TEXT("ping") || Command == TEXT("get_status") || Command == TEXT("get_capabilities"))
 	{
-		if (Domain.Namespace != Namespace || !Domain.Handler.IsValid())
-		{
-			continue;
-		}
-		for (const FCortexCommandInfo& Info : Domain.Handler->GetSupportedCommands())
-		{
-			if (Info.Name == DomainCommand)
-			{
-				return Info.bRollbackSafe;
-			}
-		}
+		return true;
+	}
+
+	FString Namespace;
+	FString DomainCommand;
+	if (!Command.Split(TEXT("."), &Namespace, &DomainCommand) || Namespace.IsEmpty() || DomainCommand.IsEmpty())
+	{
 		return false;
 	}
-	return false;
+
+	const FCortexCommandInfo* Info = FindCommandInfo(Namespace, DomainCommand);
+	return Info != nullptr && Info->bSafeWhilePaused;
+}
+
+const FCortexCommandInfo* FCortexCommandRouter::FindCommandInfo(const FString& Namespace, const FString& SubCommand) const
+{
+	for (const FCortexRegisteredDomain& Domain : RegisteredDomains)
+	{
+		if (Domain.Namespace == Namespace)
+		{
+			return Domain.Commands.Find(SubCommand);
+		}
+	}
+	return nullptr;
 }
 
 void FCortexBatchScope::SetRollbackEnabled(bool bEnabled)
@@ -377,7 +389,23 @@ FCortexCommandResult FCortexCommandRouter::Execute(
 		{
 			if (Domain.Namespace == Namespace)
 			{
-				return Domain.Handler->Execute(SubCommand, Params, MoveTemp(DeferredCallback));
+				// A request without a "params" object arrives here as a null pointer. Domain handlers
+				// dereference Params unconditionally, so hand them an empty object instead.
+				const TSharedPtr<FJsonObject> SafeParams = Params.IsValid() ? Params : TSharedPtr<FJsonObject>(MakeShared<FJsonObject>());
+
+				// The published declaration is the contract: refuse an undeclared param before the
+				// handler can load, transact or mutate anything. A command absent from the table is
+				// left to the handler, which reports its own unknown-command error.
+				if (const FCortexCommandInfo* Info = Domain.Commands.Find(SubCommand))
+				{
+					FCortexCommandResult Refusal;
+					if (!FCortexCommandContract::ValidateParams(*Info, SafeParams, Refusal))
+					{
+						Domain.Handler->DecorateParamRefusal(SubCommand, SafeParams, Refusal);
+						return Refusal;
+					}
+				}
+				return Domain.Handler->Execute(SubCommand, SafeParams, MoveTemp(DeferredCallback));
 			}
 		}
 
@@ -386,6 +414,18 @@ FCortexCommandResult FCortexCommandRouter::Execute(
 	}
 
 	return Error(CortexErrorCodes::UnknownCommand, FString::Printf(TEXT("Unknown command: %s"), *Command));
+}
+
+/** Serializes result warnings the same way for top-level responses and batch entries. */
+static TArray<TSharedPtr<FJsonValue>> WarningsToJson(const TArray<FString>& Warnings)
+{
+	TArray<TSharedPtr<FJsonValue>> WarningsArray;
+	WarningsArray.Reserve(Warnings.Num());
+	for (const FString& Warning : Warnings)
+	{
+		WarningsArray.Add(MakeShared<FJsonValueString>(Warning));
+	}
+	return WarningsArray;
 }
 
 FString FCortexCommandRouter::ResultToJson(const FCortexCommandResult& Result, double TimingMs, const FString& RequestId)
@@ -408,12 +448,7 @@ FString FCortexCommandRouter::ResultToJson(const FCortexCommandResult& Result, d
 
 		if (Result.Warnings.Num() > 0)
 		{
-			TArray<TSharedPtr<FJsonValue>> WarningsArray;
-			for (const FString& Warning : Result.Warnings)
-			{
-				WarningsArray.Add(MakeShared<FJsonValueString>(Warning));
-			}
-			ResponseJson->SetArrayField(TEXT("warnings"), WarningsArray);
+			ResponseJson->SetArrayField(TEXT("warnings"), WarningsToJson(Result.Warnings));
 		}
 	}
 	else
@@ -472,7 +507,15 @@ void FCortexCommandRouter::RegisterDomain(
 	const FString& Version,
 	TSharedPtr<ICortexDomainHandler> Handler)
 {
-	RegisteredDomains.Add({ Namespace, DisplayName, Version, Handler });
+	FCortexRegisteredDomain& Domain = RegisteredDomains.Add_GetRef({ Namespace, DisplayName, Version, Handler });
+	if (Handler.IsValid())
+	{
+		for (FCortexCommandInfo& Info : Handler->GetSupportedCommands())
+		{
+			const FString Name = Info.Name;
+			Domain.Commands.Add(Name, MoveTemp(Info));
+		}
+	}
 	bCapabilitiesCacheDirty = true;
 
 	if (!bCacheTickerScheduled)
@@ -899,14 +942,24 @@ FCortexCommandResult FCortexCommandRouter::HandleBatch(const TSharedPtr<FJsonObj
 
 	const double BatchStartTime = FPlatformTime::Seconds();
 
-	// Single transaction for entire batch
-	FScopedTransaction Transaction(FText::FromString(
-		FString::Printf(TEXT("Cortex: Batch (%d commands)"), CommandsArray->Num())
-	));
+	// Single transaction for entire batch. A composite passes a descriptive label so one undo
+	// entry names the composed asset; an unlabeled batch keeps the historic title.
+	FString TransactionLabel;
+	Params->TryGetStringField(TEXT("label"), TransactionLabel);
+	TransactionLabel.TrimStartAndEndInline();
+	const FText TransactionTitle = TransactionLabel.IsEmpty()
+		? FText::FromString(FString::Printf(TEXT("Cortex: Batch (%d commands)"), CommandsArray->Num()))
+		: FText::FromString(TransactionLabel);
+	FScopedTransaction Transaction(TransactionTitle);
 
 	// RAII: sets IsInBatch()=true, defers PostEditChange
 	FCortexBatchScope BatchScope;
-	FCortexBatchScope::CaptureDirtyBaseline();
+	// The baseline is consumed only by rollback verification; skip the full UPackage walk for
+	// read-only and plain batches (issue #224).
+	if (bRollbackOnError)
+	{
+		FCortexBatchScope::CaptureDirtyBaseline();
+	}
 	FCortexBatchScope::SetRollbackEnabled(bRollbackOnError);
 
 	TArray<TSharedPtr<FJsonValue>> ResultsArray;
@@ -1028,11 +1081,19 @@ FCortexCommandResult FCortexCommandRouter::HandleBatch(const TSharedPtr<FJsonObj
 			{
 				EntryResult->SetObjectField(TEXT("data"), SubResult.Data);
 			}
+			if (SubResult.Warnings.Num() > 0)
+			{
+				EntryResult->SetArrayField(TEXT("warnings"), WarningsToJson(SubResult.Warnings));
+			}
 		}
 		else
 		{
 			EntryResult->SetStringField(TEXT("error_code"), SubResult.ErrorCode);
 			EntryResult->SetStringField(TEXT("error_message"), SubResult.ErrorMessage);
+			if (SubResult.ErrorDetails.IsValid())
+			{
+				EntryResult->SetObjectField(TEXT("details"), SubResult.ErrorDetails);
+			}
 			bSawFailure = true;
 		}
 
@@ -1147,6 +1208,9 @@ FCortexCommandResult FCortexCommandRouter::HandleGetStatus(const TSharedPtr<FJso
 
 	// Project name
 	Data->SetStringField(TEXT("project_name"), FApp::GetProjectName());
+
+	// Instances of one workspace share the project name; the full path tells them apart.
+	Data->SetStringField(TEXT("project_path"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
 
 	// Subsystem availability
 	TSharedPtr<FJsonObject> Subsystems = MakeShared<FJsonObject>();

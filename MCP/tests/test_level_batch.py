@@ -114,7 +114,7 @@ class TestValidateLevelBatchSpec:
                     "label": "Fill",
                     "folder": "Lighting",
                     "tags": ["indoor"],
-                    "properties": {"PointLightComponent0.Intensity": 5000},
+                    "properties": {"PointLightComponent.Intensity": 5000},
                 },
                 {
                     "op": "modify",
@@ -143,6 +143,16 @@ class TestBuildLevelBatchCommands:
         assert commands[0]["params"]["class_name"] == "PointLight"
         assert commands[0]["params"]["location"] == [0, 0, 100]
 
+    def test_spawn_forwards_anchor(self):
+        """Issue #360: spawn ops pass the anchor preset to level.spawn_actor unchanged."""
+        commands, _, _ = _build_level_batch_commands(
+            [{"op": "spawn", "class": "StaticMeshActor", "anchor": "bottom_center"}],
+            save=False,
+        )
+        assert len(commands) == 1
+        assert commands[0]["command"] == "level.spawn_actor"
+        assert commands[0]["params"]["anchor"] == "bottom_center"
+
     def test_spawn_with_folder_and_tags(self):
         commands, _, _ = _build_level_batch_commands(
             [{"op": "spawn", "id": "a", "class": "PointLight", "folder": "Lights", "tags": ["interior"]}],
@@ -162,14 +172,14 @@ class TestBuildLevelBatchCommands:
                     "op": "spawn",
                     "id": "a",
                     "class": "PointLight",
-                    "properties": {"PointLightComponent0.Intensity": 8000},
+                    "properties": {"LightComponent0.Intensity": 8000},
                 }
             ],
             save=False,
         )
         prop_cmds = [c for c in commands if c["command"] == "level.set_component_property"]
         assert len(prop_cmds) == 1
-        assert prop_cmds[0]["params"]["component"] == "PointLightComponent0"
+        assert prop_cmds[0]["params"]["component"] == "LightComponent0"
         assert prop_cmds[0]["params"]["property"] == "Intensity"
         assert prop_cmds[0]["params"]["value"] == 8000
 
@@ -216,14 +226,14 @@ class TestBuildLevelBatchCommands:
                 {
                     "op": "modify",
                     "actor": "Light_01",
-                    "properties": {"PointLightComponent0.Intensity": 5000},
+                    "properties": {"PointLightComponent.Intensity": 5000},
                 }
             ],
             save=False,
         )
         prop_cmds = [c for c in commands if c["command"] == "level.set_component_property"]
         assert len(prop_cmds) == 1
-        assert prop_cmds[0]["params"]["component"] == "PointLightComponent0"
+        assert prop_cmds[0]["params"]["component"] == "PointLightComponent"
         assert prop_cmds[0]["params"]["property"] == "Intensity"
         assert prop_cmds[0]["params"]["value"] == 5000
 
@@ -362,7 +372,8 @@ class TestLevelBatchTool:
         tool = self._get_tool(conn)
         result = json.loads(tool(operations=[{"op": "spawn"}]))  # missing class
         assert result["success"] is False
-        assert "Invalid spec" in result["error"]
+        assert result["_error"]
+        assert "Invalid spec" in result["_message"]
         conn.send_command.assert_not_called()
 
     def test_success_response_shape(self):
@@ -393,6 +404,65 @@ class TestLevelBatchTool:
         assert result["actor_count"] == 1
         assert "PointLight_0" in result["spawned_actors"]
         assert result["completed_steps"] == result["total_steps"]
+
+    def test_success_surfaces_native_step_warnings(self):
+        conn = MagicMock()
+        conn.send_command.return_value = {
+            "data": {
+                "results": [
+                    {
+                        "success": True,
+                        "index": 0,
+                        "command": "level.spawn_actor",
+                        "data": {"name": "PointLight_0"},
+                        "warnings": ["Actor has no StaticMeshComponent; mesh parameter ignored"],
+                        "timing_ms": 10,
+                    },
+                    {
+                        "success": True,
+                        "index": 1,
+                        "command": "level.set_folder",
+                        "data": {},
+                        "timing_ms": 1,
+                    },
+                ],
+                "total_timing_ms": 11,
+            }
+        }
+        tool = self._get_tool(conn)
+        result = json.loads(tool(
+            operations=[{
+                "op": "spawn",
+                "class": "PointLight",
+                "mesh": "/Engine/BasicShapes/Cube.Cube",
+                "folder": "Lights",
+            }],
+            save=False,
+        ))
+
+        assert result["success"] is True
+        assert result["warnings"] == [
+            {
+                "step": 0,
+                "command": "level.spawn_actor",
+                "warnings": ["Actor has no StaticMeshComponent; mesh parameter ignored"],
+            }
+        ]
+
+    def test_success_without_native_warnings_has_no_warnings_field(self):
+        conn = MagicMock()
+        conn.send_command.return_value = {
+            "data": {
+                "results": [
+                    {"success": True, "index": 0, "command": "level.spawn_actor", "data": {"name": "A"}},
+                ],
+            }
+        }
+        tool = self._get_tool(conn)
+        result = json.loads(tool(operations=[{"op": "spawn", "class": "PointLight"}], save=False))
+
+        assert result["success"] is True
+        assert "warnings" not in result
 
     def test_partial_failure_response_includes_op_id(self):
         conn = MagicMock()
@@ -449,4 +519,5 @@ class TestLevelBatchTool:
             )
         )
         assert result["success"] is False
-        assert "Connection error" in result["error"]
+        assert result["_error"] == "CONNECTION_ERROR"
+        assert "refused" in result["_message"]

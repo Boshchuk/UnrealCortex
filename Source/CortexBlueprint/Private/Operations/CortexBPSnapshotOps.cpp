@@ -83,13 +83,7 @@ namespace CortexBPSnapshotPrivate
 		return Values;
 	}
 
-	// ---- reflection helpers (CortexBlueprint has no UMG dependency; see CortexBPAnalysisOps) ----
-
-	bool IsWidgetBlueprint(const UBlueprint* Blueprint)
-	{
-		static const UClass* WidgetBlueprintClass = FindObject<UClass>(nullptr, TEXT("/Script/UMGEditor.WidgetBlueprint"));
-		return WidgetBlueprintClass && Blueprint && Blueprint->IsA(WidgetBlueprintClass);
-	}
+	// ---- reflection helpers (CortexBlueprint has no UMG dependency; see FCortexBPAssetOps::IsWidgetBlueprint) ----
 
 	UObject* ReadObjectProperty(const UObject* Owner, const TCHAR* Name)
 	{
@@ -169,12 +163,29 @@ namespace CortexBPSnapshotPrivate
 			&& !CastField<FMulticastDelegateProperty>(Property);
 	}
 
+	/**
+	 * A resolved object or class reference is a complete snapshot value: its identity is the whole
+	 * value, so the serializer's identity-only warning does not make the record incomplete. Every
+	 * other issue (a depth cut, unsupported text metadata, ...) still does.
+	 */
+	bool IsCompleteSnapshotValue(const FCortexPropertySerializationResult& Result)
+	{
+		for (const FCortexSerializationIssue& Issue : Result.Issues)
+		{
+			if (Issue.Code != TEXT("OBJECT_REFERENCE_IDENTITY_ONLY"))
+			{
+				return false;
+			}
+		}
+		return Result.Issues.Num() > 0 || !Result.bPartial;
+	}
+
 	TSharedPtr<FJsonValue> SerializeProperty(
 		const FProperty* Property, const void* Container, const FString& Name, bool& bOutIncomplete)
 	{
 		const FCortexPropertySerializationResult Result = FCortexSerializer::PropertyToJsonDeep(
 			Property, Property->ContainerPtrToValuePtr<void>(Container), FCortexSerializationPolicy(), Name);
-		bOutIncomplete = Result.Issues.Num() > 0 || Result.bPartial;
+		bOutIncomplete = !IsCompleteSnapshotValue(Result);
 		return Result.JsonValue.IsValid() ? Result.JsonValue : TSharedPtr<FJsonValue>(MakeShared<FJsonValueNull>());
 	}
 
@@ -359,7 +370,7 @@ namespace CortexBPSnapshotPrivate
 	{
 		FRecords Records;
 		static const UClass* WidgetClass = FindObject<UClass>(nullptr, TEXT("/Script/UMG.Widget"));
-		const UObject* WidgetTree = IsWidgetBlueprint(Blueprint) ? ReadObjectProperty(Blueprint, TEXT("WidgetTree")) : nullptr;
+		const UObject* WidgetTree = FCortexBPAssetOps::IsWidgetBlueprint(Blueprint) ? ReadObjectProperty(Blueprint, TEXT("WidgetTree")) : nullptr;
 		if (!WidgetTree || !WidgetClass)
 		{
 			return {};
@@ -383,7 +394,7 @@ namespace CortexBPSnapshotPrivate
 	TArray<TSharedPtr<FJsonValue>> BuildBindings(const UBlueprint* Blueprint)
 	{
 		FRecords Records;
-		const FArrayProperty* BindingsProperty = IsWidgetBlueprint(Blueprint)
+		const FArrayProperty* BindingsProperty = FCortexBPAssetOps::IsWidgetBlueprint(Blueprint)
 			? CastField<FArrayProperty>(Blueprint->GetClass()->FindPropertyByName(TEXT("Bindings"))) : nullptr;
 		const FStructProperty* BindingStruct = BindingsProperty ? CastField<FStructProperty>(BindingsProperty->Inner) : nullptr;
 		if (!BindingStruct)
@@ -415,7 +426,7 @@ namespace CortexBPSnapshotPrivate
 	TArray<TSharedPtr<FJsonValue>> BuildAnimations(const UBlueprint* Blueprint)
 	{
 		FRecords Records;
-		const FArrayProperty* AnimationsProperty = IsWidgetBlueprint(Blueprint)
+		const FArrayProperty* AnimationsProperty = FCortexBPAssetOps::IsWidgetBlueprint(Blueprint)
 			? CastField<FArrayProperty>(Blueprint->GetClass()->FindPropertyByName(TEXT("Animations"))) : nullptr;
 		const FObjectProperty* AnimationInner = AnimationsProperty ? CastField<FObjectProperty>(AnimationsProperty->Inner) : nullptr;
 		if (!AnimationInner)
@@ -625,6 +636,73 @@ namespace CortexBPSnapshotPrivate
 		return true;
 	}
 
+	/** FText descriptors compare through their identity (case-sensitive); everything else uses JSON equality. */
+	bool SnapshotJsonValuesEqual(const TSharedPtr<FJsonValue>& Left, const TSharedPtr<FJsonValue>& Right)
+	{
+		if (!Left.IsValid() || !Right.IsValid())
+		{
+			return false;
+		}
+		if (Left->Type != Right->Type)
+		{
+			// Native JSON comparison intentionally treats 42 and "42" as equal; keep that for scalars.
+			return FJsonValue::CompareEqual(*Left, *Right);
+		}
+		switch (Left->Type)
+		{
+		case EJson::Object:
+		{
+			const TSharedPtr<FJsonObject> LeftObject = Left->AsObject();
+			const TSharedPtr<FJsonObject> RightObject = Right->AsObject();
+			if (!LeftObject.IsValid() || !RightObject.IsValid())
+			{
+				return false;
+			}
+			FString LeftType;
+			FString RightType;
+			if (LeftObject->TryGetStringField(TEXT("type"), LeftType)
+				&& RightObject->TryGetStringField(TEXT("type"), RightType)
+				&& LeftType == TEXT("FText") && RightType == TEXT("FText")
+				&& LeftObject->HasTypedField<EJson::String>(TEXT("value"))
+				&& RightObject->HasTypedField<EJson::String>(TEXT("value")))
+			{
+				TArray<FString> Errors;
+				return FCortexSerializer::TextDescriptorsEqual(Left, Right, Errors);
+			}
+			TSet<FString> Names;
+			for (const auto& Pair : LeftObject->Values) { Names.Add(FString(Pair.Key.ToView())); }
+			for (const auto& Pair : RightObject->Values) { Names.Add(FString(Pair.Key.ToView())); }
+			for (const FString& Name : Names)
+			{
+				if (!SnapshotJsonValuesEqual(LeftObject->TryGetField(Name), RightObject->TryGetField(Name)))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		case EJson::Array:
+		{
+			const TArray<TSharedPtr<FJsonValue>>& LeftArray = Left->AsArray();
+			const TArray<TSharedPtr<FJsonValue>>& RightArray = Right->AsArray();
+			if (LeftArray.Num() != RightArray.Num())
+			{
+				return false;
+			}
+			for (int32 Index = 0; Index < LeftArray.Num(); ++Index)
+			{
+				if (!SnapshotJsonValuesEqual(LeftArray[Index], RightArray[Index]))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		default:
+			return FJsonValue::CompareEqual(*Left, *Right);
+		}
+	}
+
 	/** Equal on every field except those ignored; the `value` field of a float/double pair compares at float precision. */
 	bool FieldsEqual(const TSharedPtr<FJsonObject>& A, const TSharedPtr<FJsonObject>& B,
 		const TSet<FString>& Ignored = TSet<FString>(), const bool bFloatPrecisionValue = false)
@@ -654,7 +732,7 @@ namespace CortexBPSnapshotPrivate
 				}
 				continue;
 			}
-			if (!FJsonValue::CompareEqual(*Left, *Right))
+			if (!SnapshotJsonValuesEqual(Left, Right))
 			{
 				return false;
 			}
@@ -672,7 +750,7 @@ namespace CortexBPSnapshotPrivate
 		{
 			const TSharedPtr<FJsonValue> Left = A->TryGetField(Name);
 			const TSharedPtr<FJsonValue> Right = B->TryGetField(Name);
-			if (!Left.IsValid() || !Right.IsValid() || !FJsonValue::CompareEqual(*Left, *Right))
+			if (!Left.IsValid() || !Right.IsValid() || !SnapshotJsonValuesEqual(Left, Right))
 			{
 				Changed.Add(Name);
 			}
@@ -814,7 +892,7 @@ FCortexCommandResult FCortexBPSnapshotOps::ExportSnapshot(const TSharedPtr<FJson
 	UBlueprint* Blueprint = FCortexBPAssetOps::LoadBlueprint(AssetPath, LoadError);
 	if (!Blueprint)
 	{
-		return FCortexCommandRouter::Error(CortexErrorCodes::AssetNotFound, LoadError);
+		return FCortexCommandRouter::Error(CortexErrorCodes::BlueprintNotFound, LoadError);
 	}
 
 	FString BuildError;

@@ -155,7 +155,7 @@ def test_default_text_mode_emits_one_compact_json_block(tmp_path):
 
             # Wrapping must not replace the published input contracts with a generic wrapper.
             core_schema = tools["core_cmd"].inputSchema
-            assert set(core_schema["properties"]) == {"command", "params"}
+            assert set(core_schema["properties"]) == {"command", "params", "timeout_s"}
             assert core_schema["required"] == ["command"]
             assert core_schema.get("additionalProperties") is True
             profile_schema = tools["profile_operation_schema"].inputSchema
@@ -199,22 +199,19 @@ def test_strict_invocation_shape_is_refused_without_becoming_wrapped_output(tmp_
     _run(scenario)
 
 
-def test_opaque_failure_text_is_preserved_verbatim(tmp_path):
+def test_unreachable_editor_failure_is_one_canonical_json_envelope(tmp_path):
     project = _write_project(tmp_path)
 
     async def scenario():
         async with open_test_client(project) as session:
-            # No editor is reachable: the router returns a plain non-JSON failure string.
+            # No editor is reachable: the router reports the canonical connection failure.
             result = await session.call_tool("core_cmd", {"command": "get_status", "params": {}})
-            text = _single_text(result)
+            assert result.isError is True
             assert result.structuredContent is None
-            assert text.startswith("Error:")
-            try:
-                json.loads(text)
-            except json.JSONDecodeError:
-                pass
-            else:  # pragma: no cover - a parsing failure must never become empty success
-                raise AssertionError("opaque failure text was reported as JSON")
+            payload = json.loads(_single_text(result))
+            assert payload["success"] is False
+            assert payload["_error"] == "CONNECTION_ERROR"
+            assert payload["_message"]
 
     _run(scenario)
 
@@ -286,8 +283,10 @@ def test_optional_gen_tool_is_registered_and_refuses_before_submitting_a_job(tmp
             assert "\n" not in text
             assert result.structuredContent is None
             payload = json.loads(text)
+            assert result.isError is True
             assert payload["success"] is False
-            assert "unsupported_modality" in payload["error"]
+            assert payload["_error"]
+            assert "unsupported_modality" in payload["_message"]
 
     _run(scenario)
 
@@ -377,7 +376,7 @@ class _ProviderTripwire:
     def __init__(self):
         self.send_calls: list[str] = []
 
-    async def send(self, command, params=None, **kwargs):
+    def send_command(self, command, params=None, **kwargs):
         self.send_calls.append(command)
         raise AssertionError("the adapter test must not submit a generation job")
 
@@ -396,8 +395,10 @@ def test_optional_gen_async_registration_actually_runs_without_provider_contact(
         assert "\n" not in text
         assert result.structuredContent is None
         payload = json.loads(text)
+        assert result.isError is True
         assert payload["success"] is False
-        assert "unsupported_modality" in payload["error"]
+        assert payload["_error"]
+        assert "unsupported_modality" in payload["_message"]
         assert connection.send_calls == []
 
         # Supported modality: the awaited body reaches the provider boundary, so the tripwire
@@ -547,8 +548,10 @@ class TestInvocationLocalSizeAttribution:
         status_text, other_text, refused_text = asyncio.run(scenario())
         sizes = _response_sizes(connection)
 
-        # No editor: the second route records its own command and then fails opaquely.
-        assert other_text.startswith("Error:")
+        # No editor: the second route records its own command and then fails canonically.
+        other_payload = json.loads(other_text)
+        assert other_payload["success"] is False
+        assert other_payload["_error"] == "CONNECTION_ERROR"
         assert json.loads(refused_text)["_error"] == "INVALID_INVOCATION_SHAPE"
 
         assert sizes["total"]["calls"] == 3
@@ -637,7 +640,7 @@ def test_startup_toolset_exposes_exactly_the_design_surface(tmp_path, toolset, e
                 },
             ))
             # No editor: the route reached the native boundary instead of being refused locally.
-            assert schema_probe.startswith("Error:"), schema_probe
+            assert json.loads(schema_probe)["_error"] == "CONNECTION_ERROR", schema_probe
 
             # The profile facade is registered exactly where the preset advertises it.
             assert ("profile_operation_schema" in names) == (
@@ -760,7 +763,9 @@ def test_ui_preset_exposes_the_umg_router_and_its_router_dependencies(tmp_path):
             assert result.structuredContent is None
             # No editor is reachable, so the route failed at the native boundary instead of
             # being refused locally as an unknown tool or command.
-            assert text.startswith("Error:")
+            payload = json.loads(text)
+            assert payload["success"] is False
+            assert payload["_error"] == "CONNECTION_ERROR"
 
     _run(scenario)
 
@@ -815,3 +820,57 @@ def test_registration_allowlist_excludes_unlisted_tools_without_wrapping():
         assert recorder.recorded == []
 
     _run(scenario)
+
+
+def _schema_string_titles(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "title" and isinstance(value, str):
+                yield value
+            yield from _schema_string_titles(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _schema_string_titles(item)
+
+
+def test_registered_tool_schemas_carry_no_generated_titles():
+    """Pydantic titles restate each property name and cost tokens in every tool listing."""
+    from cortex_mcp import server
+
+    async def scenario():
+        tools = await server.mcp.list_tools()
+        assert tools
+        for tool in tools:
+            # A property *named* title is part of the contract; a string-valued title annotation
+            # is the generated noise. Check the value, not the key spelling.
+            assert list(_schema_string_titles(tool.inputSchema)) == [], tool.name
+            # Stripping must leave the argument contract itself intact.
+            assert tool.inputSchema.get("type") == "object", tool.name
+            assert isinstance(tool.inputSchema.get("properties"), dict), tool.name
+
+    _run(scenario)
+
+
+def test_strip_schema_titles_keeps_a_property_named_title():
+    from cortex_mcp.tool_output import strip_schema_titles
+
+    schema = {
+        "title": "Args",
+        "type": "object",
+        "properties": {
+            "title": {"title": "Title", "type": "string"},
+            "items": {"anyOf": [{"title": "Item", "type": "object"}, {"type": "null"}], "title": "Items"},
+        },
+        "required": ["title"],
+    }
+
+    assert strip_schema_titles(schema) == {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "items": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+        },
+        "required": ["title"],
+    }
+    assert schema["title"] == "Args"
+

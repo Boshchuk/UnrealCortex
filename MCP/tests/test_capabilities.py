@@ -39,8 +39,11 @@ def test_remove_graph_fallback_contract_is_explicit():
     cmd = _command("blueprint", "remove_graph", _FALLBACK_STRUCTURED)
     params = {p["name"]: p for p in cmd["params"]}
 
-    for name in ("asset_path", "name", "dry_run", "compile", "save"):
+    for name in ("asset_path", "dry_run", "compile", "save"):
         assert params[name]["required"] is True
+    # Exactly one of name (single graph) or names (batch, issue 274) is required; neither is required alone.
+    assert params["name"]["required"] is False
+    assert params["names"]["type"] == "array"
 
     assert params["dry_run"]["type"] == "boolean"
     assert params["compile"]["type"] == "boolean"
@@ -56,7 +59,7 @@ def test_capabilities_fixture_reports_current_plugin_version():
     fixture = json.loads(
         (FIXTURES_DIR / "capabilities_cache_full.json").read_text(encoding="utf-8")
     )
-    assert fixture["plugin_version"] == "0.3.0"
+    assert fixture["plugin_version"] == "0.4.101"
 
 
 def test_load_capabilities_cache_reads_saved_cortex_file(tmp_path):
@@ -485,6 +488,12 @@ def _fake_anim_capabilities(command_names: list[str]) -> dict:
         "remove_notify_state": common_asset + [
             {"name": "selector", "type": "object", "required": True}, expected, *optional_mutation,
         ],
+        "get_animbp_info": common_asset,
+        "sample_runtime_pose": [
+            {"name": "actor", "type": "string", "required": False},
+            {"name": "bones", "type": "array", "required": True},
+            {"name": "timeout_seconds", "type": "number", "required": False},
+        ],
     }
     return {
         "domains": {
@@ -580,6 +589,16 @@ def test_anim_docstrings_advertise_the_function_rebind_family():
     assert "remove_variable" not in function_sentence
     assert "adopt_native_member" in docstring
     assert "add_notify" not in docstring
+
+
+def test_anim_docstrings_advertise_runtime_pose_sampling_when_live():
+    """sample_runtime_pose is a read-only PIE inspection command: advertised whenever the live editor exposes it."""
+    live = build_router_docstrings(_fake_anim_capabilities(["sample_runtime_pose"]))["anim"]
+    assert "sample_runtime_pose" in live
+    assert "game time" in live
+
+    absent = build_router_docstrings(_fake_anim_capabilities(["get_animbp_info"]))["anim"]
+    assert "sample_runtime_pose" not in absent
 
 
 class TestFallbackDrift:
@@ -798,7 +817,7 @@ def test_core_names_view_never_truncates_the_saved_capabilities_cache(tmp_path, 
     assert names_view.get("_error") is None, names_view
     assert sorted(names_view["domains"]) == sorted(capabilities["domains"])
     assert all(
-        "params" not in command
+        isinstance(command, str)
         for domain in names_view["domains"].values()
         for command in domain["commands"]
     )
@@ -828,35 +847,41 @@ REFLECT_STANDALONE_TOOL_NAMES = frozenset({
     "reflect_cache_status",
     "rebuild_graph_cache",
     "query_class_context",
+    "impact_analysis",
+})
+
+# The six thin reflect wrappers (get_dependencies, get_referencers, query_class_detail,
+# query_class_hierarchy, query_overrides, query_usages) were removed: reflect_cmd already
+# lists the commands they wrapped. They must not come back through any preset.
+REMOVED_REFLECT_WRAPPERS = frozenset({
     "get_dependencies",
+    "get_referencers",
     "query_class_detail",
     "query_class_hierarchy",
-    "impact_analysis",
     "query_overrides",
-    "get_referencers",
     "query_usages",
 })
 
 # ui: core/data/blueprint/graph/umg/editor routers; blueprint_compose, widget_compose;
-# profile_operation_schema, schema_generate, editor_restart.
+# profile_operation_schema, schema_generate, editor_restart, editor_start.
 UI_TOOLSET = frozenset({
-    "core_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "umg_cmd", "editor_cmd",
+    "core_cmd", "object_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "umg_cmd", "editor_cmd",
     "blueprint_compose", "widget_compose",
-    "profile_operation_schema", "schema_generate", "editor_restart",
+    "profile_operation_schema", "schema_generate", "editor_restart", "editor_start",
 })
 
 # blueprint: core/data/blueprint/graph/editor/reflect routers; blueprint_compose; all 11
-# Reflect standalone tools; profile_operation_schema, schema_generate, editor_restart.
+# Reflect standalone tools; profile_operation_schema, schema_generate, editor_restart, editor_start.
 BLUEPRINT_TOOLSET = frozenset({
-    "core_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "editor_cmd", "reflect_cmd",
+    "core_cmd", "object_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "editor_cmd", "reflect_cmd",
     "blueprint_compose",
-    "profile_operation_schema", "schema_generate", "editor_restart",
+    "profile_operation_schema", "schema_generate", "editor_restart", "editor_start",
 }) | REFLECT_STANDALONE_TOOL_NAMES
 
-# data: core/data/editor routers; apply_import_ops_json, schema_generate, editor_restart.
+# data: core/data/editor routers; apply_import_ops_json, schema_generate, editor_restart, editor_start.
 DATA_TOOLSET = frozenset({
-    "core_cmd", "data_cmd", "editor_cmd",
-    "apply_import_ops_json", "schema_generate", "editor_restart",
+    "core_cmd", "object_cmd", "data_cmd", "editor_cmd",
+    "apply_import_ops_json", "schema_generate", "editor_restart", "editor_start",
 })
 
 # ``all`` (the default) is the full registered surface for a project without optional domains.
@@ -865,7 +890,7 @@ DEFAULT_TOOLSET_SURFACE = frozenset(
     | {
         "blueprint_compose", "material_compose", "material_instance_compose",
         "widget_compose", "level_compose", "scenario_compose", "statetree_compose",
-        "editor_restart", "profile_operation_schema", "qa_test_step", "schema_generate",
+        "editor_restart", "editor_start", "profile_operation_schema", "qa_test_step", "schema_generate",
         "apply_import_ops_json",
     }
     | REFLECT_STANDALONE_TOOL_NAMES

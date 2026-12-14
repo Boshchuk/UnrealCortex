@@ -24,9 +24,8 @@ _MCP_ROOT = _TESTS_DIR.parent
 _PROJECT_ROOT = _MCP_ROOT.parent.parent.parent
 _SRC_DIR = _MCP_ROOT / "src"
 _TOOLS_DIR = _SRC_DIR / "tools"
-_EDITOR_TOOLS_DIR = _TOOLS_DIR / "editor"
 
-for path in (_SRC_DIR, _TOOLS_DIR, _EDITOR_TOOLS_DIR):
+for path in (_SRC_DIR, _TOOLS_DIR):
     path_str = str(path)
     if path_str not in sys.path:
         sys.path.insert(0, path_str)
@@ -236,7 +235,7 @@ def actors_for_test(tcp_connection, cleanup_actors):
 
 
 def _map_tool_call(name: str, args: dict) -> tuple[str, dict]:
-    if name in {"core_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "level_cmd", "material_cmd", "umg_cmd", "qa_cmd", "reflect_cmd", "editor_cmd", "statetree_cmd", "anim_cmd", "blueprint_compose", "material_compose", "material_instance_compose", "widget_compose", "level_compose", "scenario_compose", "editor_restart", "schema_generate", "qa_test_step", "profile_operation_schema"}:
+    if name in {"core_cmd", "object_cmd", "data_cmd", "blueprint_cmd", "graph_cmd", "level_cmd", "material_cmd", "umg_cmd", "qa_cmd", "reflect_cmd", "editor_cmd", "statetree_cmd", "anim_cmd", "blueprint_compose", "material_compose", "material_instance_compose", "widget_compose", "level_compose", "scenario_compose", "editor_restart", "editor_start", "schema_generate", "qa_test_step", "profile_operation_schema"}:
         return name, args
 
     if name == "level_batch":
@@ -272,7 +271,7 @@ def _map_tool_call(name: str, args: dict) -> tuple[str, dict]:
 
     umg_names = {
         "add_widget", "remove_widget", "reparent", "get_tree", "get_widget", "list_widget_classes",
-        "duplicate_widget", "set_widget_variable", "set_color", "set_text", "set_font", "set_brush",
+        "duplicate_widget", "replace_widget", "set_widget_variable", "set_color", "set_text", "set_font", "set_brush",
         "set_padding", "set_anchor", "set_alignment", "set_size", "set_visibility", "set_property",
         "get_property", "get_schema", "create_animation", "list_animations", "remove_animation",
         "list_animation_bindings", "remove_animation_binding",
@@ -367,7 +366,7 @@ def mcp_client(tcp_connection):
             if name == "batch_query":
                 normalized_args = _normalize_data_args(name, args)
                 params = {"commands": normalized_args["commands"]}
-                for key in ("stop_on_error", "rollback_on_error", "verify_rollback"):
+                for key in ("label", "stop_on_error", "rollback_on_error", "verify_rollback"):
                     if key in normalized_args:
                         params[key] = normalized_args[key]
                 response = tcp_connection.send_command("batch", params)

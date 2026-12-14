@@ -13,9 +13,26 @@ struct FCortexPendingDeferred
 {
 	FSocket* ClientSocket = nullptr;
 	FString RequestId;
+	FString Command;
 	double StartTime = 0.0;
 	double TimeoutSeconds = 30.0;
 };
+
+/** Who is on the other end of a connection, as reported by its client_hello handshake. Empty until then. */
+struct FCortexClientInfo
+{
+	FString Client;
+	FString Harness;
+	/** Full path of the .uproject the client is configured for. */
+	FString ProjectPath;
+	int32 Pid = 0;
+};
+
+/**
+ * True when two project paths name the same file, ignoring slash style, case, "..", and a trailing slash.
+ * Empty paths never match. Used to tell whether a client works on this editor's workspace instance.
+ */
+CORTEXCORE_API bool CortexProjectPathsMatch(const FString& A, const FString& B);
 
 class CORTEXCORE_API FCortexTcpServer
 {
@@ -34,6 +51,24 @@ public:
 	void Stop();
 	bool IsRunning() const;
 	void SendDeferredResponse(int32 DeferredId, const FCortexCommandResult& Result);
+
+	/**
+	 * Where the Blueprint debugger holds the game thread, as a JSON object of optional string fields
+	 * (reason, blueprint_path, blueprint_name, graph_name, node_name, node_title, node_class, node_guid), or
+	 * null when it cannot say. Called on the game thread while the debugger is paused; the domain that knows
+	 * the debugger binds it, so the transport stays free of editor-domain types.
+	 */
+	using FPauseLocationProvider = TFunction<TSharedPtr<FJsonObject>()>;
+	void SetPauseLocationProvider(FPauseLocationProvider Provider);
+	void ClearPauseLocationProvider();
+
+	/**
+	 * Which commands may run while the debugger holds the game thread (the router answers from each
+	 * command's SafeWhilePaused() declaration). Every other command is refused with BLUEPRINT_BREAKPOINT_HIT
+	 * without being dispatched. client_hello is always allowed.
+	 */
+	using FPausedCommandPredicate = TFunction<bool(const FString& Command)>;
+	void SetPausedCommandPredicate(FPausedCommandPredicate Predicate);
 	void SetClientDisconnectCallback(FClientDisconnectCallback Callback);
 
 	/** Get the port the server is currently bound to. Returns 0 if not running. Game-thread-only. */
@@ -41,6 +76,9 @@ public:
 
 	/** Get number of active clients. Excludes sockets accepted since the last tick (pending promotion). Game-thread-only. */
 	int32 GetClientCount() const;
+
+	/** One entry per active client, in connection order. Clients that sent no client_hello have empty fields. Game-thread-only. */
+	TArray<FCortexClientInfo> GetClientInfos() const;
 
 	static constexpr int32 MaxMessageSize = 2 * 1024 * 1024;  // 2MB
 
@@ -50,6 +88,21 @@ private:
 
 	/** Process data for a single client socket. Returns false if client should be removed. */
 	bool ProcessSingleClient(FSocket* InClientSocket);
+
+	/**
+	 * Intra-frame debugging (a Blueprint breakpoint) holds the game thread inside a nested Slate loop, so
+	 * the core ticker does not run. Slate's pre-tick is the only game-thread hook the loop still calls.
+	 */
+	void OnSlatePreTick(float DeltaTime);
+	/** Pending sockets accepted since the last tick join the client list. */
+	void PromotePendingSockets();
+	/** The request pass while the game thread is paused in the debugger. Never destroys a socket. */
+	void ProcessClientDataWhilePaused();
+	/** Answers the request whose dispatcher is blocked and every pending deferred request, once each. */
+	void AnswerRequestsBlockedByPause();
+	/** bAlreadyDispatched: the command was already running when the pause began, so it is not safe to blindly retry. */
+	FCortexCommandResult MakePauseRefusal(const FString& Command, bool bAlreadyDispatched) const;
+	bool IsCommandSafeWhilePaused(const FString& Command) const;
 
 	/** Queue a JSON response and flush it without blocking the Game Thread. */
 	bool SendResponse(FSocket* InClientSocket, const FString& ResponseString);
@@ -69,6 +122,16 @@ private:
 	friend class FCortexTcpServerDeferredSendFailureRetiresClientTest;
 	friend class FCortexTcpServerProcessesBufferedRequestsWithoutNewDataTest;
 	friend class FCortexTcpServerPendingSocketsStopTest;
+	friend class FCortexTcpServerRejectsOversizedRequestTest;
+	friend class FCortexTcpServerAcceptsRequestAtMaxMessageSizeTest;
+	friend class FCortexTcpServerStaleDeferredCallbackIgnoredTest;
+	friend class FCortexTcpServerClientHelloRecordsClientInfoTest;
+	friend class FCortexTcpServerBlueprintPauseAnswersInFlightTest;
+	friend class FCortexTcpServerBlueprintPauseAnswersDeferredTest;
+	friend class FCortexTcpServerBlueprintPauseInFlightDeferredResultTest;
+	friend class FCortexTcpServerBlueprintPauseBufferSurvivesTest;
+	friend class FCortexTcpServerBlueprintPauseServesBlockedSocketTest;
+	friend class FCortexTcpServerBlueprintPauseNamesLocationTest;
 #endif
 
 	/** Close and destroy a client socket */
@@ -100,14 +163,36 @@ private:
 	TSet<FSocket*> PendingClientDisconnects;
 	TArray<FSocket*> PendingClientSockets;
 	FCriticalSection PendingSocketsCS;
-	TMap<FSocket*, FString> ReceiveBuffers;
+	/** Raw UTF-8 bytes per client; lines are decoded whole and bounded by MaxMessageSize. */
+	TMap<FSocket*, TArray<uint8>> ReceiveBuffers;
+	/** Identity reported by each client's client_hello; removed with the socket. */
+	TMap<FSocket*, FCortexClientInfo> ClientInfos;
+	/**
+	 * The request whose dispatcher is on the stack right now, per socket. A Blueprint breakpoint pauses the
+	 * game thread inside such a dispatcher; the paused pass answers it, and the dispatch that eventually
+	 * returns must then stay silent so the client never reads a second frame for one request.
+	 */
+	struct FInFlightRequest
+	{
+		FString RequestId;
+		FString Command;
+		bool bAnsweredWhilePaused = false;
+	};
+	TMap<FSocket*, FInFlightRequest> InFlightRequests;
+	FPauseLocationProvider PauseLocationProvider;
+	FPausedCommandPredicate PausedCommandPredicate;
+	FDelegateHandle SlatePreTickHandle;
+	FCortexCommandResult HandleClientHello(FSocket* InClientSocket, const TSharedPtr<FJsonObject>& Params);
 	void CheckDeferredTimeouts();
 	/** Thread-safe flag for running state. Overall server state queries (GetBoundPort, GetClientCount) remain game-thread-only. */
 	FThreadSafeBool bRunning = false;
 	FTSTicker::FDelegateHandle TickDelegateHandle;
 	FCommandDispatcher CommandDispatcher;
 	TMap<int32, FCortexPendingDeferred> PendingDeferred;
+	/** Never reset: a callback from an earlier run must not match a later request's id. */
 	int32 NextDeferredId = 1;
+	/** Valid while running; deferred callbacks hold a weak reference so they cannot reach a stopped or destroyed server. */
+	TSharedPtr<bool> AliveToken;
 
 	FClientDisconnectCallback ClientDisconnectCallback;
 
