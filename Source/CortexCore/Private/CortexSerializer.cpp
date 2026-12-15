@@ -1068,6 +1068,16 @@ TSharedPtr<FJsonObject> FCortexSerializer::NonDefaultPropertiesToJson(const UObj
 	return ObjectNonDefaultPropertiesToJson(Object, DefaultObject, MaxDepth);
 }
 
+namespace
+{
+	/**
+	 * Instanced sub-objects expanded on the current serialization path (backport of upstream 28c40d23, #226).
+	 * Its length is the expansion depth. Cycles (component AttachParent <-> AttachChildren, UWidget::Slot <->
+	 * UPanelSlot::Content) and pathological depth would otherwise recurse until the stack overflows.
+	 */
+	thread_local TArray<const UObject*> GCortexExpandedInstancedObjects;
+}
+
 TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Property, const void* ValuePtr)
 {
 	if (Property == nullptr || ValuePtr == nullptr)
@@ -1276,9 +1286,18 @@ TSharedPtr<FJsonValue> FCortexSerializer::PropertyToJson(const FProperty* Proper
 			// Instanced sub-object: serialize as {"_class": "...", "properties": {...}}
 			if (Property->HasAllPropertyFlags(CPF_InstancedReference))
 			{
+				// The non-instanced representation (object path) ends a cycle or an over-deep chain.
+				TArray<const UObject*>& Expanded = GCortexExpandedInstancedObjects;
+				if (Expanded.Contains(Object) || Expanded.Num() >= FCortexSerializationPolicy().MaxDepth)
+				{
+					return MakeShared<FJsonValueString>(Object->GetPathName());
+				}
+
 				TSharedPtr<FJsonObject> SubObj = MakeShared<FJsonObject>();
 				SubObj->SetStringField(TEXT("_class"), Object->GetClass()->GetName());
+				Expanded.Add(Object);
 				TSharedPtr<FJsonObject> Props = StructToJson(Object->GetClass(), static_cast<const void*>(Object));
+				Expanded.Pop(EAllowShrinking::No);
 				if (Props.IsValid() && Props->Values.Num() > 0)
 				{
 					SubObj->SetObjectField(TEXT("properties"), Props);
