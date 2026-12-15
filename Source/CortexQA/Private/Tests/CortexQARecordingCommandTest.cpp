@@ -101,7 +101,7 @@ bool FCortexQANewCommandsRegisteredTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Should include stop_recording"), Names.Contains(TEXT("stop_recording")));
     TestTrue(TEXT("Should include replay_session"), Names.Contains(TEXT("replay_session")));
     TestTrue(TEXT("Should include cancel_replay"), Names.Contains(TEXT("cancel_replay")));
-    TestEqual(TEXT("Total command count should be 15"), Commands.Num(), 15);
+    TestEqual(TEXT("Total command count should be 24"), Commands.Num(), 24);
 
     return true;
 }
