@@ -57,6 +57,11 @@ struct FCortexQACallWatchRequest
  * call that goes through UFunction::Invoke is seen: ProcessEvent (native code calling a UFUNCTION or a Blueprint
  * event) and script-VM calls to native functions. A script function called from script, and a direct C++ call, never
  * reach Invoke. All entry points run on the game thread; calls from other threads are forwarded unrecorded.
+ *
+ * A static native function can also be entered through EX_CallMath, which calls its native entry point directly and
+ * leaves Stack.CurrentNativeFunction unset (UE 5.4.4 ScriptCore.cpp:1071, UE 5.8 ScriptCore.cpp:1124). Such a
+ * function therefore gets its own slot thunk that knows which function it stands for; at most MaxStaticNativeHooks
+ * distinct static native functions can be watched per editor session, and Start refuses more.
  */
 class FCortexQACallWatcher
 {
@@ -72,6 +77,9 @@ public:
 	/** Module shutdown: restores hooked functions without returning data. */
 	void Shutdown();
 
+	/** Slot thunks for static native functions; a slot stays bound to its function for the editor session. */
+	static constexpr int32 MaxStaticNativeHooks = 16;
+
 private:
 	struct FHook
 	{
@@ -82,19 +90,28 @@ private:
 		int32 SavedEventGraphCallOffset = INDEX_NONE;
 #endif
 		bool bPatched = false;
+		/** Index into StaticSlots for a static native function, else INDEX_NONE. */
+		int32 StaticSlot = INDEX_NONE;
 	};
 
 	static void RecordingThunk(UObject* Context, FFrame& Stack, RESULT_DECL);
+	template <int32 Slot>
+	static void StaticSlotThunk(UObject* Context, FFrame& Stack, RESULT_DECL);
+	static FNativeFuncPtr GetStaticSlotThunk(int32 Slot);
+	static bool IsStaticNative(const UFunction* Function);
 
 	void Patch(UFunction* Function);
 	void Unpatch(FHook& Hook);
 	void UnpatchAllLocked();
-	void Invoke(UObject* Context, FFrame& Stack, RESULT_DECL);
+	void Invoke(UObject* Context, FFrame& Stack, RESULT_DECL, UFunction* KnownFunction);
 	bool Matches(const UObject* Target) const;
 
 	FCriticalSection Lock;
 	/** Entries are never removed: a call that already read the thunk pointer still needs its original entry point. */
 	TMap<UFunction*, FHook> Hooks;
+	/** Function bound to each static slot thunk; never cleared, like Hooks. */
+	UFunction* StaticSlots[MaxStaticNativeHooks] = {};
+	int32 NumStaticSlots = 0;
 	bool bActive = false;
 	double StartSeconds = 0.0;
 	double DurationSeconds = 0.0;

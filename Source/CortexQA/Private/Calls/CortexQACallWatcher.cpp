@@ -111,6 +111,25 @@ bool FCortexQACallWatcher::Start(const FCortexQACallWatchRequest& Request, TArra
 		return false;
 	}
 
+	// A static native function needs a slot thunk (see the class comment); refuse what cannot be told apart.
+	int32 NewStaticSlots = 0;
+	for (const UFunction* Function : Functions)
+	{
+		const FHook* Existing = Hooks.Find(const_cast<UFunction*>(Function));
+		if (IsStaticNative(Function) && (Existing == nullptr || Existing->StaticSlot == INDEX_NONE))
+		{
+			++NewStaticSlots;
+		}
+	}
+	if (NumStaticSlots + NewStaticSlots > MaxStaticNativeHooks)
+	{
+		OutErrorCode = CortexErrorCodes::UnsupportedOperation;
+		OutError = FString::Printf(
+			TEXT("Cannot watch %d more static native function(s): a Blueprint calls them through EX_CallMath, which does not say which function runs, so each needs its own slot and only %d of %d remain for this editor session"),
+			NewStaticSlots, MaxStaticNativeHooks - NumStaticSlots, MaxStaticNativeHooks);
+		return false;
+	}
+
 	for (UFunction* Function : Functions)
 	{
 		Patch(Function);
@@ -174,7 +193,20 @@ void FCortexQACallWatcher::Patch(UFunction* Function)
 	Hook.SavedEventGraphCallOffset = Function->EventGraphCallOffset;
 	Function->EventGraphFunction = nullptr;
 #endif
-	Function->SetNativeFunc(&FCortexQACallWatcher::RecordingThunk);
+	if (IsStaticNative(Function))
+	{
+		if (Hook.StaticSlot == INDEX_NONE)
+		{
+			check(NumStaticSlots < MaxStaticNativeHooks); // Start reserved the slots.
+			Hook.StaticSlot = NumStaticSlots++;
+			StaticSlots[Hook.StaticSlot] = Function;
+		}
+		Function->SetNativeFunc(GetStaticSlotThunk(Hook.StaticSlot));
+	}
+	else
+	{
+		Function->SetNativeFunc(&FCortexQACallWatcher::RecordingThunk);
+	}
 	Hook.bPatched = true;
 }
 
@@ -219,13 +251,43 @@ bool FCortexQACallWatcher::Matches(const UObject* Target) const
 
 void FCortexQACallWatcher::RecordingThunk(UObject* Context, FFrame& Stack, RESULT_DECL)
 {
-	Get().Invoke(Context, Stack, RESULT_PARAM);
+	Get().Invoke(Context, Stack, RESULT_PARAM, nullptr);
 }
 
-void FCortexQACallWatcher::Invoke(UObject* Context, FFrame& Stack, RESULT_DECL)
+template <int32 Slot>
+void FCortexQACallWatcher::StaticSlotThunk(UObject* Context, FFrame& Stack, RESULT_DECL)
 {
-	UFunction* Function = Stack.CurrentNativeFunction;
-	check(Function != nullptr);
+	FCortexQACallWatcher& Watcher = Get();
+	Watcher.Invoke(Context, Stack, RESULT_PARAM, Watcher.StaticSlots[Slot]);
+}
+
+FNativeFuncPtr FCortexQACallWatcher::GetStaticSlotThunk(int32 Slot)
+{
+	static const FNativeFuncPtr Thunks[MaxStaticNativeHooks] = {
+		&StaticSlotThunk<0>, &StaticSlotThunk<1>, &StaticSlotThunk<2>, &StaticSlotThunk<3>,
+		&StaticSlotThunk<4>, &StaticSlotThunk<5>, &StaticSlotThunk<6>, &StaticSlotThunk<7>,
+		&StaticSlotThunk<8>, &StaticSlotThunk<9>, &StaticSlotThunk<10>, &StaticSlotThunk<11>,
+		&StaticSlotThunk<12>, &StaticSlotThunk<13>, &StaticSlotThunk<14>, &StaticSlotThunk<15>,
+	};
+	static_assert(UE_ARRAY_COUNT(Thunks) == MaxStaticNativeHooks, "one thunk per static slot");
+	check(Slot >= 0 && Slot < MaxStaticNativeHooks);
+	return Thunks[Slot];
+}
+
+bool FCortexQACallWatcher::IsStaticNative(const UFunction* Function)
+{
+	// The Kismet compiler emits EX_CallMath only for FUNC_Static|FUNC_Final|FUNC_Native functions
+	// (KismetCompilerVMBackend.cpp:1303); every other function is entered through UFunction::Invoke.
+	return Function->HasAllFunctionFlags(FUNC_Static | FUNC_Native);
+}
+
+void FCortexQACallWatcher::Invoke(UObject* Context, FFrame& Stack, RESULT_DECL, UFunction* KnownFunction)
+{
+	// A slot thunk passes its function: EX_CallMath leaves Stack.CurrentNativeFunction unset (or set to the
+	// calling script function). The shared thunk is installed only on functions entered through UFunction::Invoke,
+	// which sets it.
+	UFunction* Function = KnownFunction != nullptr ? KnownFunction : Stack.CurrentNativeFunction;
+	checkf(Function != nullptr, TEXT("CortexQA call watch: a hooked entry point ran without its UFunction"));
 
 	FNativeFuncPtr Original = nullptr;
 	int32 Order = INDEX_NONE;
@@ -236,7 +298,7 @@ void FCortexQACallWatcher::Invoke(UObject* Context, FFrame& Stack, RESULT_DECL)
 	{
 		FScopeLock ScopeLock(&Lock);
 		const FHook* Hook = Hooks.Find(Function);
-		check(Hook != nullptr && Hook->Original != nullptr);
+		checkf(Hook != nullptr && Hook->Original != nullptr, TEXT("CortexQA call watch: %s reached the recording thunk but is not hooked"), *Function->GetPathName());
 		Original = Hook->Original;
 		if (bActive && IsInGameThread() && Matches(Target))
 		{
